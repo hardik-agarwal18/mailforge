@@ -177,8 +177,11 @@ func TestIntegrationTemporarySMTPFailureRetriesAndEventuallyDelivers(t *testing.
 		RejectCode:  451,
 	})
 	policy := RetryPolicy{
-		InitialDelay: 40 * time.Millisecond,
-		MaxDelay:     100 * time.Millisecond,
+		// Keep a generous pre-deadline window so database queries and race
+		// instrumentation cannot consume the entire retry delay before the
+		// duplicate-event assertion runs.
+		InitialDelay: 2 * time.Second,
+		MaxDelay:     2 * time.Second,
 		MaxQueueAge:  time.Hour,
 		MaxAttempts:  3,
 	}
@@ -195,6 +198,13 @@ func TestIntegrationTemporarySMTPFailureRetriesAndEventuallyDelivers(t *testing.
 
 	if err := processor.Process(ctx, job); err != nil {
 		t.Fatalf("process initial temporary SMTP failure: %v", err)
+	}
+
+	// Check the duplicate immediately after the retry is committed. This must
+	// happen before next_attempt_at; the longer test delay keeps this assertion
+	// deterministic under the race detector and slower CI database execution.
+	if err := processor.Process(ctx, job); !errors.Is(err, ErrRecipientScheduled) {
+		t.Fatalf("duplicate pre-deadline delivery event error = %v, want ErrRecipientScheduled", err)
 	}
 
 	var status string
@@ -232,9 +242,6 @@ func TestIntegrationTemporarySMTPFailureRetriesAndEventuallyDelivers(t *testing.
 	}
 	if !outboxAvailableAt.Equal(nextAttemptAt) {
 		t.Fatalf("recipient retry time %s differs from outbox availability %s", nextAttemptAt, outboxAvailableAt)
-	}
-	if err := processor.Process(ctx, job); !errors.Is(err, ErrRecipientScheduled) {
-		t.Fatalf("duplicate pre-deadline delivery event error = %v, want ErrRecipientScheduled", err)
 	}
 
 	if wait := time.Until(nextAttemptAt); wait > 0 {

@@ -24,6 +24,9 @@ const (
 	maxLineSize           = 1000
 	maxMessageSize        = 10 * 1024 * 1024
 	maxAuthFailures       = 5
+	commandIdleTimeout    = 5 * time.Minute
+	dataIdleTimeout       = 5 * time.Minute
+	responseWriteTimeout  = 10 * time.Second
 	tlsHandshakeTimeout   = 10 * time.Second
 	authenticationTimeout = 5 * time.Second
 )
@@ -48,6 +51,33 @@ type Server struct {
 	authSlots       chan struct{}
 	dataSlots       chan struct{}
 	authRateLimiter AuthAttemptLimiter
+	timeouts        connectionTimeouts
+}
+
+// connectionTimeouts keeps each blocking SMTP phase bounded independently.
+// The fields are private so production callers use the defaults; tests can
+// shorten them to exercise timeout behavior without long sleeps.
+type connectionTimeouts struct {
+	commandIdle    time.Duration
+	dataIdle       time.Duration
+	tlsHandshake   time.Duration
+	authentication time.Duration
+}
+
+func (t connectionTimeouts) withDefaults() connectionTimeouts {
+	if t.commandIdle <= 0 {
+		t.commandIdle = commandIdleTimeout
+	}
+	if t.dataIdle <= 0 {
+		t.dataIdle = dataIdleTimeout
+	}
+	if t.tlsHandshake <= 0 {
+		t.tlsHandshake = tlsHandshakeTimeout
+	}
+	if t.authentication <= 0 {
+		t.authentication = authenticationTimeout
+	}
+	return t
 }
 
 // NewServer creates an unauthenticated SMTP listener for trusted local message
@@ -200,8 +230,7 @@ func (s *Server) StartContext(ctx context.Context) error {
 				s.handleConnectionContext(ctx, conn)
 			}(conn)
 		default:
-			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-			_ = writeReply(conn, "421 4.3.2 Too many concurrent connections")
+			_ = writeReplyWithTimeout(conn, "421 4.3.2 Too many concurrent connections", time.Second)
 			_ = conn.Close()
 		}
 	}
@@ -224,7 +253,7 @@ func (s *Server) handleConnectionContext(ctx context.Context, conn net.Conn) {
 		_ = conn.Close()
 	}()
 
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
+	timeouts := s.timeouts.withDefaults()
 
 	reader := bufio.NewReaderSize(conn, 4096)
 	session := NewSession()
@@ -234,6 +263,9 @@ func (s *Server) handleConnectionContext(ctx context.Context, conn net.Conn) {
 	}
 
 	for {
+		// A command deadline is an inactivity timeout, not a deadline measured
+		// from when the TCP connection was first accepted.
+		_ = conn.SetReadDeadline(time.Now().Add(timeouts.commandIdle))
 		line, err := readSMTPLine(reader, maxLineSize)
 		if err != nil {
 			if err != io.EOF {
@@ -300,7 +332,8 @@ func (s *Server) handleConnectionContext(ctx context.Context, conn net.Conn) {
 			}
 
 			tlsConn := tls.Server(conn, s.tlsConfig)
-			handshakeCtx, cancel := context.WithTimeout(ctx, tlsHandshakeTimeout)
+			_ = conn.SetDeadline(time.Now().Add(timeouts.tlsHandshake))
+			handshakeCtx, cancel := context.WithTimeout(ctx, timeouts.tlsHandshake)
 			err := tlsConn.HandshakeContext(handshakeCtx)
 			cancel()
 			if err != nil {
@@ -310,7 +343,7 @@ func (s *Server) handleConnectionContext(ctx context.Context, conn net.Conn) {
 
 			conn = tlsConn
 			reader = bufio.NewReaderSize(conn, 4096)
-			_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
+			_ = conn.SetDeadline(time.Time{})
 			session.ResetTransaction()
 			session.Hostname = ""
 			session.ESMTP = false
@@ -342,9 +375,9 @@ func (s *Server) handleConnectionContext(ctx context.Context, conn net.Conn) {
 				return
 			}
 
-			_ = conn.SetDeadline(time.Now().Add(authenticationTimeout))
-			username, password, authErr := readAuthCredentials(conn, reader, cmd.Arg)
-			_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
+			_ = conn.SetDeadline(time.Now().Add(timeouts.authentication))
+			username, password, authErr := readAuthCredentialsWithTimeout(conn, reader, cmd.Arg, timeouts.authentication)
+			_ = conn.SetDeadline(time.Time{})
 			if authErr != nil {
 				if errors.Is(authErr, errUnsupportedAuthMechanism) {
 					_ = writeReply(conn, "504 5.5.4 Unrecognized authentication mechanism")
@@ -359,7 +392,7 @@ func (s *Server) handleConnectionContext(ctx context.Context, conn net.Conn) {
 			}
 
 			clientIP := remoteIP(conn)
-			rateLimitCtx, cancelRateLimit := context.WithTimeout(ctx, authenticationTimeout)
+			rateLimitCtx, cancelRateLimit := context.WithTimeout(ctx, timeouts.authentication)
 			allowed, rateLimitErr := s.authRateLimiter.Allow(
 				rateLimitCtx, clientIP, username,
 				s.limits.AuthAttemptsPerIP, s.limits.AuthAttemptsPerUsername, s.limits.AuthWindow,
@@ -383,7 +416,7 @@ func (s *Server) handleConnectionContext(ctx context.Context, conn net.Conn) {
 				_ = writeReply(conn, "454 4.7.0 Authentication capacity temporarily exhausted")
 				return
 			}
-			authCtx, cancel := context.WithTimeout(ctx, authenticationTimeout)
+			authCtx, cancel := context.WithTimeout(ctx, timeouts.authentication)
 			identity, authErr := s.authenticator.Authenticate(authCtx, username, password)
 			cancel()
 			<-s.authSlots
@@ -502,13 +535,20 @@ func (s *Server) handleConnectionContext(ctx context.Context, conn net.Conn) {
 			}
 
 			submissionStarted := time.Now()
-			rawMessage, err := receiveMessage(reader)
+			// DATA has its own inactivity budget, independent of command reads.
+			rawMessage, err := receiveMessage(conn, reader, timeouts.dataIdle)
+			_ = conn.SetReadDeadline(time.Time{})
 			if err != nil {
 				<-s.dataSlots
 				if s.metrics != nil {
 					s.metrics.RecordSubmission(time.Since(submissionStarted), false)
 				}
-				_ = writeReply(conn, "552 5.3.4 Message size exceeds fixed maximum message size")
+				var networkErr net.Error
+				if errors.As(err, &networkErr) && networkErr.Timeout() {
+					_ = writeReply(conn, "421 4.4.2 Timeout waiting for message DATA")
+				} else {
+					_ = writeReply(conn, "552 5.3.4 Message size exceeds fixed maximum message size")
+				}
 				session.ResetTransaction()
 				return
 			}
@@ -632,6 +672,15 @@ func remoteIP(conn net.Conn) string {
 }
 
 func readAuthCredentials(conn net.Conn, reader *bufio.Reader, argument string) (string, string, error) {
+	return readAuthCredentialsWithTimeout(conn, reader, argument, responseWriteTimeout)
+}
+
+func readAuthCredentialsWithTimeout(
+	conn net.Conn,
+	reader *bufio.Reader,
+	argument string,
+	responseTimeout time.Duration,
+) (string, string, error) {
 	fields := strings.Fields(argument)
 	if len(fields) == 0 || len(fields) > 2 {
 		return "", "", errAuthProtocol
@@ -644,7 +693,7 @@ func readAuthCredentials(conn net.Conn, reader *bufio.Reader, argument string) (
 		if len(fields) == 2 {
 			response = fields[1]
 		} else {
-			if err := writeReply(conn, "334 "); err != nil {
+			if err := writeReplyWithTimeout(conn, "334 ", responseTimeout); err != nil {
 				return "", "", err
 			}
 			line, err := readSMTPLine(reader, maxLineSize)
@@ -678,7 +727,7 @@ func readAuthCredentials(conn net.Conn, reader *bufio.Reader, argument string) (
 			}
 			username = string(decoded)
 		} else {
-			if err := writeReply(conn, "334 VXNlcm5hbWU6"); err != nil {
+			if err := writeReplyWithTimeout(conn, "334 VXNlcm5hbWU6", responseTimeout); err != nil {
 				return "", "", err
 			}
 			line, err := readSMTPLine(reader, maxLineSize)
@@ -698,7 +747,7 @@ func readAuthCredentials(conn net.Conn, reader *bufio.Reader, argument string) (
 		if username == "" {
 			return "", "", errAuthProtocol
 		}
-		if err := writeReply(conn, "334 UGFzc3dvcmQ6"); err != nil {
+		if err := writeReplyWithTimeout(conn, "334 UGFzc3dvcmQ6", responseTimeout); err != nil {
 			return "", "", err
 		}
 		passwordLine, err := readSMTPLine(reader, maxLineSize)
@@ -739,9 +788,10 @@ func readSMTPLine(reader *bufio.Reader, limit int) (string, error) {
 	}
 }
 
-func receiveMessage(reader *bufio.Reader) ([]byte, error) {
+func receiveMessage(conn net.Conn, reader *bufio.Reader, idleTimeout time.Duration) ([]byte, error) {
 	var message []byte
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
 		line, err := readSMTPLine(reader, maxLineSize)
 		if err != nil {
 			return nil, err
@@ -786,8 +836,29 @@ func parsePath(arg, prefix string) (string, bool) {
 }
 
 func writeReply(conn net.Conn, reply string) error {
-	_, err := fmt.Fprintf(conn, "%s\r\n", reply)
-	return err
+	return writeReplyWithTimeout(conn, reply, responseWriteTimeout)
+}
+
+func writeReplyWithTimeout(conn net.Conn, reply string, timeout time.Duration) error {
+	if timeout > 0 {
+		if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return fmt.Errorf("set SMTP response write deadline: %w", err)
+		}
+	}
+
+	_, writeErr := fmt.Fprintf(conn, "%s\r\n", reply)
+	if timeout <= 0 {
+		return writeErr
+	}
+
+	clearErr := conn.SetWriteDeadline(time.Time{})
+	if writeErr != nil {
+		return writeErr
+	}
+	if clearErr != nil {
+		return fmt.Errorf("clear SMTP response write deadline: %w", clearErr)
+	}
+	return nil
 }
 
 func writeMultilineReply(conn net.Conn, replies []string) error {
