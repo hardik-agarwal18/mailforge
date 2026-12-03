@@ -294,3 +294,166 @@ func integrationSendingDomainPostgres(t *testing.T) *pgxpool.Pool {
 
 	return db
 }
+
+func TestIntegrationVerifySendingDomainRejectsRecreatedClaimWithSameToken(t *testing.T) {
+	db := integrationSendingDomainPostgres(t)
+	repository := NewRepository(db)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	createSendingDomainTestCredential(t, ctx, db, "row-identity-owner")
+	claim, err := repository.AddSendingDomain(ctx, "row-identity-owner", "example.test")
+	if err != nil {
+		t.Fatalf("add sending domain: %v", err)
+	}
+
+	var originalRowID, credentialID string
+	if err := db.QueryRow(ctx, `
+		SELECT id::text, smtp_credential_id::text
+		FROM smtp_sending_domains
+		WHERE domain = $1
+	`, claim.Domain).Scan(&originalRowID, &credentialID); err != nil {
+		t.Fatalf("read original sending-domain identity: %v", err)
+	}
+
+	resolver := &gatedTXTResolver{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+		records: []string{claim.VerificationToken},
+	}
+	verifyDone := make(chan error, 1)
+	go func() {
+		_, verifyErr := repository.VerifySendingDomain(ctx, "row-identity-owner", claim.Domain, resolver)
+		verifyDone <- verifyErr
+	}()
+
+	select {
+	case <-resolver.started:
+	case <-ctx.Done():
+		t.Fatal("verification did not reach DNS lookup")
+	}
+
+	if err := repository.RemoveSendingDomain(ctx, "row-identity-owner", claim.Domain); err != nil {
+		t.Fatalf("remove original claim during DNS lookup: %v", err)
+	}
+
+	var replacementRowID, replacementToken string
+	if err := db.QueryRow(ctx, `
+		INSERT INTO smtp_sending_domains (smtp_credential_id, domain, verification_token)
+		VALUES ($1::uuid, $2, $3)
+		RETURNING id::text, verification_token
+	`, credentialID, claim.Domain, claim.VerificationToken).Scan(&replacementRowID, &replacementToken); err != nil {
+		t.Fatalf("recreate sending-domain claim with the same token: %v", err)
+	}
+	if replacementRowID == originalRowID {
+		t.Fatal("recreated claim unexpectedly reused the original row ID")
+	}
+	if replacementToken != claim.VerificationToken {
+		t.Fatalf("recreated claim token = %q, want original token %q", replacementToken, claim.VerificationToken)
+	}
+
+	close(resolver.release)
+	if err := <-verifyDone; !errors.Is(err, ErrSendingDomainChanged) {
+		t.Fatalf("stale verification after same-token row recreation = %v, want ErrSendingDomainChanged", err)
+	}
+
+	domains, err := repository.ListSendingDomains(ctx, "row-identity-owner")
+	if err != nil {
+		t.Fatalf("list claim after stale verification: %v", err)
+	}
+	if len(domains) != 1 || domains[0].VerifiedAt != nil {
+		t.Fatalf("recreated claim after stale verification = %#v, want one unverified claim", domains)
+	}
+}
+
+func TestIntegrationVerifySendingDomainRejectsCredentialChangeOnSameClaim(t *testing.T) {
+	db := integrationSendingDomainPostgres(t)
+	repository := NewRepository(db)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	createSendingDomainTestCredential(t, ctx, db, "credential-before-change")
+	createSendingDomainTestCredential(t, ctx, db, "credential-after-change")
+	claim, err := repository.AddSendingDomain(ctx, "credential-before-change", "example.test")
+	if err != nil {
+		t.Fatalf("add sending domain: %v", err)
+	}
+
+	var originalRowID, originalCredentialID, replacementCredentialID string
+	if err := db.QueryRow(ctx, `
+		SELECT d.id::text, d.smtp_credential_id::text
+		FROM smtp_sending_domains d
+		JOIN smtp_credentials c ON c.id = d.smtp_credential_id
+		WHERE c.username = $1 AND d.domain = $2
+	`, "credential-before-change", claim.Domain).Scan(&originalRowID, &originalCredentialID); err != nil {
+		t.Fatalf("read original sending-domain identity: %v", err)
+	}
+	if err := db.QueryRow(ctx, `
+		SELECT id::text FROM smtp_credentials WHERE username = $1
+	`, "credential-after-change").Scan(&replacementCredentialID); err != nil {
+		t.Fatalf("read replacement credential ID: %v", err)
+	}
+	if replacementCredentialID == originalCredentialID {
+		t.Fatal("replacement credential unexpectedly has the original credential ID")
+	}
+
+	resolver := &gatedTXTResolver{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+		records: []string{claim.VerificationToken},
+	}
+	verifyDone := make(chan error, 1)
+	go func() {
+		_, verifyErr := repository.VerifySendingDomain(ctx, "credential-before-change", claim.Domain, resolver)
+		verifyDone <- verifyErr
+	}()
+
+	select {
+	case <-resolver.started:
+	case <-ctx.Done():
+		t.Fatal("verification did not reach DNS lookup")
+	}
+
+	var currentRowID, currentToken string
+	if err := db.QueryRow(ctx, `
+		UPDATE smtp_sending_domains
+		SET smtp_credential_id = $1::uuid, updated_at = NOW()
+		WHERE id = $2::uuid
+		RETURNING id::text, verification_token
+	`, replacementCredentialID, originalRowID).Scan(&currentRowID, &currentToken); err != nil {
+		t.Fatalf("change credential ownership during DNS lookup: %v", err)
+	}
+	if currentRowID != originalRowID {
+		t.Fatalf("row ID after ownership change = %q, want unchanged ID %q", currentRowID, originalRowID)
+	}
+	if currentToken != claim.VerificationToken {
+		t.Fatalf("token after ownership change = %q, want unchanged token %q", currentToken, claim.VerificationToken)
+	}
+
+	close(resolver.release)
+	if err := <-verifyDone; !errors.Is(err, ErrSendingDomainChanged) {
+		t.Fatalf("stale verification after credential change = %v, want ErrSendingDomainChanged", err)
+	}
+
+	oldOwnerDomains, err := repository.ListSendingDomains(ctx, "credential-before-change")
+	if err != nil {
+		t.Fatalf("list former owner's domains: %v", err)
+	}
+	if len(oldOwnerDomains) != 0 {
+		t.Fatalf("former owner's domains after ownership change = %#v, want none", oldOwnerDomains)
+	}
+
+	newOwnerDomains, err := repository.ListSendingDomains(ctx, "credential-after-change")
+	if err != nil {
+		t.Fatalf("list current owner's domains: %v", err)
+	}
+	if len(newOwnerDomains) != 1 {
+		t.Fatalf("current owner's domains = %#v, want one claim", newOwnerDomains)
+	}
+	if newOwnerDomains[0].VerificationToken != claim.VerificationToken {
+		t.Fatalf("current claim token = %q, want unchanged token %q", newOwnerDomains[0].VerificationToken, claim.VerificationToken)
+	}
+	if newOwnerDomains[0].VerifiedAt != nil {
+		t.Fatalf("current claim verified_at = %v, want nil", newOwnerDomains[0].VerifiedAt)
+	}
+}
