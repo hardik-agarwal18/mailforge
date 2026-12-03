@@ -57,12 +57,22 @@ func (r *Repository) ProcessDSN(
 	defer tx.Rollback(context.Background())
 
 	var email, currentStatus string
+	var finalDeliveryConfirmed bool
+	var operatorReconciled bool
 	err = tx.QueryRow(ctx, `
-		SELECT email, status
-		FROM recipients
-		WHERE id = $1::uuid
-		FOR UPDATE
-	`, recipientID).Scan(&email, &currentStatus)
+		SELECT
+			r.email,
+			r.status,
+			r.final_delivery_confirmed_at IS NOT NULL,
+			EXISTS (
+				SELECT 1
+				FROM delivery_reconciliations dr
+				WHERE dr.recipient_id = r.id
+			)
+		FROM recipients r
+		WHERE r.id = $1::uuid
+		FOR UPDATE OF r
+	`, recipientID).Scan(&email, &currentStatus, &finalDeliveryConfirmed, &operatorReconciled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return DSNProcessResult{}, ErrDSNRecipientMissing
 	}
@@ -136,21 +146,33 @@ func (r *Repository) ProcessDSN(
 	eventType := "dsn_" + report.Action
 	switch report.Action {
 	case "failed":
-		if currentStatus != "suppressed" {
+		if shouldApplyFailedDSN(currentStatus, finalDeliveryConfirmed, operatorReconciled) {
 			nextStatus = "bounced"
-			_, err = tx.Exec(ctx, `
+			tag, updateErr := tx.Exec(ctx, `
 				UPDATE recipients
 				SET status = 'bounced', bounced_at = COALESCE(bounced_at, NOW()),
 				    next_attempt_at = NULL, delivery_lease_until = NULL,
 				    delivery_lease_token = NULL, last_enhanced_status_code = $2,
 				    last_error = NULLIF($3, ''), updated_at = NOW()
 				WHERE id = $1::uuid
+				  AND status IN ('pending', 'delivering', 'deferred', 'delivered', 'unknown')
+				  AND final_delivery_confirmed_at IS NULL
+				  AND NOT EXISTS (
+					SELECT 1
+					FROM delivery_reconciliations dr
+					WHERE dr.recipient_id = recipients.id
+				  )
 			`, recipientID, report.Status, truncateDiagnostic(report.DiagnosticCode))
-			if err != nil {
-				return DSNProcessResult{}, fmt.Errorf("apply DSN failure to recipient: %w", err)
+			if updateErr != nil {
+				return DSNProcessResult{}, fmt.Errorf("apply DSN failure to recipient: %w", updateErr)
+			}
+			if tag.RowsAffected() != 1 {
+				// Keep the history event, but do not claim a state transition if
+				// the guarded update did not change exactly one recipient row.
+				nextStatus = currentStatus
 			}
 		}
-		if isHardBounceStatus(report.Status) {
+		if isHardBounceStatus(report.Status) && !finalDeliveryConfirmed {
 			_, err = tx.Exec(ctx, `
 				INSERT INTO recipient_suppressions (
 					email, mailbox_key, reason, source, source_dsn_report_id, diagnostic
@@ -173,6 +195,7 @@ func (r *Repository) ProcessDSN(
 			UPDATE recipients
 			SET final_delivery_confirmed_at = COALESCE(final_delivery_confirmed_at, NOW()), updated_at = NOW()
 			WHERE id = $1::uuid
+			  AND status NOT IN ('bounced', 'unknown', 'suppressed')
 		`, recipientID)
 		if err != nil {
 			return DSNProcessResult{}, fmt.Errorf("record final delivery confirmation: %w", err)
@@ -182,13 +205,22 @@ func (r *Repository) ProcessDSN(
 		// second send or turn next-hop acceptance into a local retry.
 	}
 
+	eventDiagnostic := truncateDiagnostic(report.DiagnosticCode)
+	if report.Action == "failed" && nextStatus == currentStatus {
+		const preservedNote = "DSN failure retained in history; recipient state preserved by transition policy"
+		if eventDiagnostic != "" {
+			eventDiagnostic += "; "
+		}
+		eventDiagnostic = truncateDiagnostic(eventDiagnostic + preservedNote)
+	}
+
 	_, err = tx.Exec(ctx, `
 		INSERT INTO delivery_status_events (
 			recipient_id, from_status, to_status, event_type,
 			enhanced_status_code, diagnostic, remote_host
 		)
 		VALUES ($1::uuid, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''))
-	`, recipientID, currentStatus, nextStatus, eventType, report.Status, truncateDiagnostic(report.DiagnosticCode), report.RemoteMTA)
+	`, recipientID, currentStatus, nextStatus, eventType, report.Status, eventDiagnostic, report.RemoteMTA)
 	if err != nil {
 		return DSNProcessResult{}, fmt.Errorf("record DSN status event: %w", err)
 	}
@@ -197,6 +229,23 @@ func (r *Repository) ProcessDSN(
 		return DSNProcessResult{}, fmt.Errorf("commit DSN status update: %w", err)
 	}
 	return result, nil
+}
+
+// shouldApplyFailedDSN defines how a permanent destination failure affects
+// the recipient's current state. A normal SMTP 250 is only next-hop acceptance,
+// so a later failed DSN may move delivered to bounced. A final-delivery DSN or
+// an explicit operator reconciliation is stronger evidence and is preserved.
+// An unresolved unknown outcome can be resolved by a definitive failed DSN.
+func shouldApplyFailedDSN(currentStatus string, finalDeliveryConfirmed, operatorReconciled bool) bool {
+	if finalDeliveryConfirmed || operatorReconciled {
+		return false
+	}
+	switch currentStatus {
+	case "pending", "delivering", "deferred", "delivered", "unknown":
+		return true
+	default:
+		return false
+	}
 }
 
 func isHardBounceStatus(status string) bool {
