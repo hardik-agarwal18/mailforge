@@ -37,9 +37,17 @@ type Report struct {
 	OriginalEnvelopeID string
 }
 
-func Parse(raw []byte) (Report, error) {
+// ValidateReportSize rejects empty and oversized DSN reports before parsing or persistence.
+func ValidateReportSize(raw []byte) error {
 	if len(raw) == 0 || len(raw) > MaxReportBytes {
-		return Report{}, fmt.Errorf("%w: report size must be between 1 and %d bytes", ErrInvalidReport, MaxReportBytes)
+		return fmt.Errorf("%w: report size must be between 1 and %d bytes", ErrInvalidReport, MaxReportBytes)
+	}
+	return nil
+}
+
+func Parse(raw []byte) (Report, error) {
+	if err := ValidateReportSize(raw); err != nil {
+		return Report{}, err
 	}
 	message, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {

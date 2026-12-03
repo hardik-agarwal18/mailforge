@@ -40,19 +40,13 @@ func (r *Repository) ProcessDSN(
 	if generator == nil {
 		return DSNProcessResult{}, errors.New("bounce address generator is required")
 	}
-	report, err := dsn.Parse(rawReport)
-	if err != nil {
-		return DSNProcessResult{}, err
-	}
 	recipientID, err := generator.RecipientID(envelopeRecipient)
 	if err != nil {
 		return DSNProcessResult{}, fmt.Errorf("verify DSN VERP address: %w", err)
 	}
-	finalMailbox, err := emailaddr.ParseMailbox(report.FinalRecipient)
-	if err != nil {
-		return DSNProcessResult{}, fmt.Errorf("invalid DSN Final-Recipient: %w", err)
+	if err := dsn.ValidateReportSize(rawReport); err != nil {
+		return DSNProcessResult{}, err
 	}
-	mailboxKey := finalMailbox.Local + "@" + strings.ToLower(finalMailbox.Domain)
 	reportHash := sha256.Sum256(rawReport)
 	reportHashHex := hex.EncodeToString(reportHash[:])
 
@@ -75,9 +69,45 @@ func (r *Repository) ProcessDSN(
 	if err != nil {
 		return DSNProcessResult{}, fmt.Errorf("load DSN recipient: %w", err)
 	}
+
+	// A previously committed byte-identical report must be acknowledged before
+	// strict parsing so retries from an older parser version remain idempotent.
+	// The recipient row lock serializes first-time processing for this recipient.
+	var duplicateAction, duplicateStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT action, enhanced_status_code
+		FROM processed_dsn_reports
+		WHERE recipient_id = $1::uuid
+		  AND report_sha256 = $2
+	`, recipientID, reportHashHex).Scan(&duplicateAction, &duplicateStatus)
+	if err == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return DSNProcessResult{}, fmt.Errorf("commit duplicate DSN: %w", err)
+		}
+		return DSNProcessResult{
+			RecipientID: recipientID,
+			Action:      duplicateAction,
+			Status:      duplicateStatus,
+			Duplicate:   true,
+		}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return DSNProcessResult{}, fmt.Errorf("check processed DSN report: %w", err)
+	}
+
+	// Only reports not previously committed are subject to current strict parsing.
+	report, err := dsn.Parse(rawReport)
+	if err != nil {
+		return DSNProcessResult{}, err
+	}
+	finalMailbox, err := emailaddr.ParseMailbox(report.FinalRecipient)
+	if err != nil {
+		return DSNProcessResult{}, fmt.Errorf("invalid DSN Final-Recipient: %w", err)
+	}
 	if !emailaddr.Equal(email, report.FinalRecipient) {
 		return DSNProcessResult{}, fmt.Errorf("%w: expected %q, report says %q", ErrDSNRecipientMismatch, email, report.FinalRecipient)
 	}
+	mailboxKey := finalMailbox.Local + "@" + strings.ToLower(finalMailbox.Domain)
 
 	var reportID string
 	err = tx.QueryRow(ctx, `
