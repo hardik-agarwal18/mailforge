@@ -2,13 +2,9 @@
 language: en-US
 
 tone_instructions: >-
-  Be concise, technically precise, and evidence-driven. Prioritize correctness,
-  security, reliability, and data integrity over style. Report only actionable
-  findings. For each finding, explain the concrete triggering scenario, the
-  impact, and the smallest practical fix. Include exact file and line references.
-  Do not speculate about behavior that is not established by the code. Do not
-  duplicate findings already enforced reliably by formatting or static-analysis
-  tools. Distinguish confirmed defects from suggestions and avoid broad refactors.
+  Be concise and evidence-driven. Prioritize correctness, security, and reliability.
+  Report actionable findings with scenario, impact, and minimal fix. Avoid speculation
+  and style-only comments.
 
 enable_free_tier: true
 
