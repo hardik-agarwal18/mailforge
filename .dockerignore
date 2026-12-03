@@ -1,0 +1,13 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+secrets
+certs
+bin
+artifacts
+coverage.out
+tmp
+*.log
+**/*.log

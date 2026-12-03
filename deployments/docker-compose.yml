@@ -1,3 +1,27 @@
+x-mailforge-app: &mailforge-app
+  image: mailforge:local
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  init: true
+  env_file:
+    - ../.env
+  volumes:
+    - ../secrets:/app/secrets:ro
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 services:
   postgres:
     image: postgres:17.11-alpine
@@ -60,22 +84,125 @@ services:
       - "127.0.0.1:1025:1025"
       - "127.0.0.1:8025:8025"
 
+  # The same image contains every Go command. Each service runs one process.
+  smtp-submission:
+    <<: *mailforge-app
+    command: ["/app/bin/smtp-submission"]
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      SMTP_SUBMISSION_ADDR: "0.0.0.0:1587"
+      SMTP_TLS_CERT_FILE: "/app/secrets/smtp-cert.pem"
+      SMTP_TLS_KEY_FILE: "/app/secrets/smtp-key.pem"
+      SUBMISSION_METRICS_ADDR: "0.0.0.0:9095"
+    ports:
+      - "127.0.0.1:1587:1587"
+    expose:
+      - "9095"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9095/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    stop_grace_period: 30s
+
+  outbox-publisher:
+    <<: *mailforge-app
+    command: ["/app/bin/outbox-publisher"]
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      OUTBOX_METRICS_ADDR: "0.0.0.0:9096"
+    expose:
+      - "9096"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9096/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    stop_grace_period: 30s
+
+  delivery-worker:
+    <<: *mailforge-app
+    command: ["/app/bin/delivery-worker"]
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      SMTP_RELAY_HOST: mailpit
+      SMTP_RELAY_PORT: "1025"
+      SMTP_RELAY_TLS_MODE: none
+      SMTP_REQUIRE_STARTTLS: "false"
+      SMTP_EHLO_NAME: mailforge.local
+      METRICS_ADDR: "0.0.0.0:9091"
+    expose:
+      - "9091"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9091/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+    stop_grace_period: 45s
+
+  # Run once after the database is available:
+  # docker compose --env-file .env -f deployments/docker-compose.yml --profile tools run --rm migrate
+  migrate:
+    <<: *mailforge-app
+    profiles: ["tools"]
+    entrypoint: ["/usr/local/bin/goose"]
+    command:
+      - "-dir"
+      - "/app/migrations"
+      - "postgres"
+      - "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+      - "up"
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes: []
+    read_only: true
+    tmpfs: []
+
   prometheus:
     image: prom/prometheus:v3.16.0
     container_name: mailforge-prometheus
     restart: unless-stopped
     ports:
       - "127.0.0.1:9093:9090"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     volumes:
-      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/prometheus.docker.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus_data:/prometheus
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
       - "--web.enable-lifecycle"
+
+    depends_on:
+      - delivery-worker
+      - outbox-publisher
+      - smtp-submission
 
   grafana:
     image: grafana/grafana:13.3.0
@@ -88,6 +215,9 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
 

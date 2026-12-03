@@ -276,6 +276,65 @@ func TestParseEncapsulatedMessage(t *testing.T) {
 	}
 }
 
+func TestParseCountsNestedMessageDecodedBytes(t *testing.T) {
+	const nestedBody = "nested body"
+	nestedMessage := "Subject: nested\r\n" +
+		"Content-Type: text/plain; charset=us-ascii\r\n\r\n" +
+		nestedBody
+	raw := []byte("Content-Type: message/rfc822\r\n\r\n" + nestedMessage)
+	wantDecodedBytes := int64(len(nestedMessage) + len(nestedBody))
+
+	t.Run("accepts content at the aggregate limit", func(t *testing.T) {
+		limits := DefaultLimits()
+		limits.MaxDecodedBytes = wantDecodedBytes
+
+		parsed, err := ParseWithLimits(raw, limits)
+		if err != nil {
+			t.Fatalf("ParseWithLimits() error = %v", err)
+		}
+		if parsed.DecodedBytes != wantDecodedBytes {
+			t.Fatalf("DecodedBytes = %d, want %d", parsed.DecodedBytes, wantDecodedBytes)
+		}
+		if len(parsed.Parts) != 1 || parsed.Parts[0].Embedded == nil {
+			t.Fatalf("expected one embedded message, got %#v", parsed.Parts)
+		}
+		if got := parsed.Parts[0].Embedded.DecodedBytes; got != int64(len(nestedBody)) {
+			t.Fatalf("embedded DecodedBytes = %d, want %d", got, len(nestedBody))
+		}
+	})
+
+	t.Run("rejects content above the aggregate limit", func(t *testing.T) {
+		limits := DefaultLimits()
+		limits.MaxDecodedBytes = wantDecodedBytes - 1
+
+		_, err := ParseWithLimits(raw, limits)
+		if !errors.Is(err, ErrMIMETooLarge) {
+			t.Fatalf("ParseWithLimits() error = %v, want ErrMIMETooLarge", err)
+		}
+	})
+}
+
+func TestParseUsesOneDecodedByteBudgetAcrossMultipleEncapsulatedMessages(t *testing.T) {
+	firstBody := strings.Repeat("a", 256)
+	secondBody := strings.Repeat("b", 256)
+	firstMessage := "Subject: first\r\n" +
+		"Content-Type: text/plain; charset=us-ascii\r\n\r\n" + firstBody
+	secondMessage := "Subject: second\r\n" +
+		"Content-Type: text/plain; charset=us-ascii\r\n\r\n" + secondBody
+	raw := []byte("Content-Type: multipart/mixed; boundary=outer\r\n\r\n" +
+		"--outer\r\nContent-Type: message/rfc822\r\n\r\n" + firstMessage + "\r\n" +
+		"--outer\r\nContent-Type: message/rfc822\r\n\r\n" + secondMessage + "\r\n" +
+		"--outer--\r\n")
+	wantDecodedBytes := int64(len(firstMessage) + len(firstBody) + len(secondMessage) + len(secondBody))
+	limits := DefaultLimits()
+	limits.MaxDecodedBytes = wantDecodedBytes - 1
+
+	_, err := ParseWithLimits(raw, limits)
+	if !errors.Is(err, ErrMIMETooLarge) {
+		t.Fatalf("ParseWithLimits() error = %v, want ErrMIMETooLarge", err)
+	}
+}
+
 func TestParseRejectsDuplicateSingletonHeaders(t *testing.T) {
 	raw := []byte("Subject: first\r\nSubject: second\r\n\r\nbody\r\n")
 	if _, err := Parse(raw); err == nil {

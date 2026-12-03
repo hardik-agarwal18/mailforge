@@ -96,10 +96,14 @@ type ParsedMessage struct {
 	DecodedBytes int64      `json:"decoded_bytes"`
 }
 
+type decodedByteCounter struct {
+	total int64
+}
+
 type parser struct {
 	limits       Limits
 	partCount    int
-	decodedBytes int64
+	decodedBytes *decodedByteCounter
 	result       ParsedMessage
 }
 
@@ -111,11 +115,14 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 }
 
 func ParseWithLimits(raw []byte, limits Limits) (*ParsedMessage, error) {
-	p := &parser{limits: normalizeLimits(limits)}
+	p := &parser{
+		limits:       normalizeLimits(limits),
+		decodedBytes: &decodedByteCounter{},
+	}
 	if err := p.parseMessageBytes(raw, 0); err != nil {
 		return nil, err
 	}
-	p.result.DecodedBytes = p.decodedBytes
+	p.result.DecodedBytes = p.decodedBytes.total
 	return &p.result, nil
 }
 
@@ -483,12 +490,17 @@ func (p *parser) parseEntity(h textproto.MIMEHeader, body io.Reader, path string
 	}
 	part.SHA256 = sha256Hex(decoded)
 	if mediaType == "message/rfc822" {
-		nestedParser := &parser{limits: p.limits, partCount: p.partCount}
+		decodedBytesBefore := p.decodedBytes.total
+		nestedParser := &parser{
+			limits:       p.limits,
+			partCount:    p.partCount,
+			decodedBytes: p.decodedBytes,
+		}
 		if nestedErr := nestedParser.parseMessageBytes(decoded, depth+1); nestedErr != nil {
 			return fmt.Errorf("parse encapsulated message at %s: %w", path, nestedErr)
 		}
 		p.partCount = nestedParser.partCount
-		nestedParser.result.DecodedBytes = nestedParser.decodedBytes
+		nestedParser.result.DecodedBytes = p.decodedBytes.total - decodedBytesBefore
 		part.Embedded = &nestedParser.result
 	}
 	p.result.Parts = append(p.result.Parts, part)
@@ -571,7 +583,7 @@ func oneHeader(h textproto.MIMEHeader, key string) (string, error) {
 }
 
 func (p *parser) remainingDecodedLimit() int64 {
-	remaining := p.limits.MaxDecodedBytes - p.decodedBytes
+	remaining := p.limits.MaxDecodedBytes - p.decodedBytes.total
 	if remaining < 0 {
 		return 0
 	}
@@ -589,7 +601,7 @@ func (p *parser) readLimited(reader io.Reader, limit int64) ([]byte, error) {
 	if int64(len(data)) > limit {
 		return nil, ErrMIMETooLarge
 	}
-	p.decodedBytes += int64(len(data))
+	p.decodedBytes.total += int64(len(data))
 	return data, nil
 }
 
