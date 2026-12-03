@@ -19,6 +19,7 @@ var (
 	ErrCredentialNotFound          = errors.New("SMTP credential not found")
 	ErrSendingDomainNotFound       = errors.New("sending domain not found")
 	ErrSendingDomainAlreadyClaimed = errors.New("sending domain is already assigned to another SMTP credential")
+	ErrSendingDomainChanged        = errors.New("sending domain changed while verification was in progress")
 	ErrDomainVerificationFailed    = errors.New("sending domain DNS verification failed")
 )
 
@@ -143,13 +144,20 @@ func (r *Repository) VerifySendingDomain(
 		return SendingDomain{}, err
 	}
 
-	var result SendingDomain
+	var (
+		domainRecordID string
+		credentialID   string
+		result         SendingDomain
+	)
 	err = r.db.QueryRow(ctx, `
-		SELECT d.domain, d.verification_token, d.verified_at
+		SELECT d.id::text, d.smtp_credential_id::text,
+		       d.domain, d.verification_token, d.verified_at
 		FROM smtp_sending_domains d
 		JOIN smtp_credentials c ON c.id = d.smtp_credential_id
 		WHERE c.username = $1 AND d.domain = $2
 	`, username, domain).Scan(
+		&domainRecordID,
+		&credentialID,
 		&result.Domain,
 		&result.VerificationToken,
 		&result.VerifiedAt,
@@ -170,12 +178,21 @@ func (r *Repository) VerifySendingDomain(
 		return SendingDomain{}, fmt.Errorf("%w: expected TXT value was not found at %s", ErrDomainVerificationFailed, result.VerificationName)
 	}
 
+	// DNS resolution happens outside the database. The claim may have been
+	// removed or replaced while that lookup was in flight, so authorize only
+	// the exact row and credential that were checked above.
 	err = r.db.QueryRow(ctx, `
 		UPDATE smtp_sending_domains
 		SET verified_at = COALESCE(verified_at, NOW()), updated_at = NOW()
-		WHERE domain = $1 AND verification_token = $2
+		WHERE id = $1::text::uuid
+		  AND smtp_credential_id = $2::text::uuid
+		  AND domain = $3
+		  AND verification_token = $4
 		RETURNING verified_at
-	`, result.Domain, result.VerificationToken).Scan(&result.VerifiedAt)
+	`, domainRecordID, credentialID, result.Domain, result.VerificationToken).Scan(&result.VerifiedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SendingDomain{}, ErrSendingDomainChanged
+	}
 	if err != nil {
 		return SendingDomain{}, fmt.Errorf("mark SMTP sending domain verified: %w", err)
 	}

@@ -120,6 +120,8 @@ func fatalDomainError(err error) {
 		log.Fatal("sending domain is not configured for this SMTP credential")
 	case errors.Is(err, smtpauth.ErrSendingDomainAlreadyClaimed):
 		log.Fatal("this domain is already assigned to another SMTP credential")
+	case errors.Is(err, smtpauth.ErrSendingDomainChanged):
+		log.Fatal("sending domain changed during DNS verification; inspect the current claim and retry")
 	case errors.Is(err, smtpauth.ErrDomainVerificationFailed):
 		log.Fatalf("domain verification did not pass: %v", err)
 	default:

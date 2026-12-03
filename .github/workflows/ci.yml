@@ -84,7 +84,7 @@ jobs:
         run: go test ./... -count=1
 
       - name: Race test critical concurrent packages
-        run: go test -race -count=1 ./internal/delivery ./internal/deliverybench ./internal/smtp
+        run: go test -race -count=1 ./internal/delivery ./internal/deliverybench ./internal/smtp ./internal/smtpauth
 
       - name: Build every command
         run: go build ./cmd/...
