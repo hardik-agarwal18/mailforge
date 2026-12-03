@@ -296,6 +296,259 @@ func TestSubmissionRequiresTLSAndAuthenticationAndBindsSender(t *testing.T) {
 	}
 }
 
+func TestSMTPResponseWriteDeadlineIsEnforced(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	writeErr := make(chan error, 1)
+	go func() {
+		writeErr <- writeReplyWithTimeout(serverConn, "250 2.0.0 OK", 50*time.Millisecond)
+	}()
+
+	select {
+	case err := <-writeErr:
+		if err == nil {
+			t.Fatal("writeReplyWithTimeout() succeeded without a client reading the response")
+		}
+		var networkErr net.Error
+		if !errors.As(err, &networkErr) || !networkErr.Timeout() {
+			t.Fatalf("writeReplyWithTimeout() error = %v, want a network timeout", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SMTP response write remained blocked beyond its deadline")
+	}
+}
+
+func TestSMTPCommandIdleDeadlineRefreshesAfterNOOP(t *testing.T) {
+	server := NewServer("127.0.0.1:0", &testAcceptor{}, nil)
+	server.timeouts.commandIdle = 500 * time.Millisecond
+
+	serverConn, clientConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		server.handleConnection(serverConn)
+		close(done)
+	}()
+	defer clientConn.Close()
+
+	reader := bufio.NewReader(clientConn)
+	assertCode(t, readReply(t, reader), "220")
+
+	for i := 0; i < 3; i++ {
+		writeCommand(t, clientConn, "NOOP")
+		assertCode(t, readReply(t, reader), "250")
+		// The total session age exceeds the configured idle timeout, while
+		// each individual idle period remains below it.
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	writeCommand(t, clientConn, "QUIT")
+	assertCode(t, readReply(t, reader), "221")
+	_ = clientConn.Close()
+	<-done
+}
+
+func TestSMTPIdleConnectionExpires(t *testing.T) {
+	server := NewServer("127.0.0.1:0", &testAcceptor{}, nil)
+	server.timeouts.commandIdle = 50 * time.Millisecond
+
+	serverConn, clientConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		server.handleConnection(serverConn)
+		close(done)
+	}()
+	defer clientConn.Close()
+
+	reader := bufio.NewReader(clientConn)
+	assertCode(t, readReply(t, reader), "220")
+	_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := readSMTPLine(reader, maxLineSize); err == nil {
+		t.Fatal("idle SMTP connection unexpectedly remained open")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("server did not close the idle SMTP connection")
+	}
+}
+
+func TestSMTPDataIdleTimeoutIsEnforced(t *testing.T) {
+	server := NewServer("127.0.0.1:0", &testAcceptor{}, nil)
+	server.timeouts.commandIdle = time.Second
+	server.timeouts.dataIdle = 50 * time.Millisecond
+
+	serverConn, clientConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		server.handleConnection(serverConn)
+		close(done)
+	}()
+	defer clientConn.Close()
+
+	reader := bufio.NewReader(clientConn)
+	assertCode(t, readReply(t, reader), "220")
+	writeCommand(t, clientConn, "EHLO data-timeout.example")
+	assertCode(t, readReply(t, reader), "250")
+	writeCommand(t, clientConn, "MAIL FROM:<sender@example.com>")
+	assertCode(t, readReply(t, reader), "250")
+	writeCommand(t, clientConn, "RCPT TO:<recipient@example.net>")
+	assertCode(t, readReply(t, reader), "250")
+	writeCommand(t, clientConn, "DATA")
+	assertCode(t, readReply(t, reader), "354")
+	_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
+
+	assertCode(t, readReply(t, reader), "421")
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("server did not close the connection after DATA timeout")
+	}
+}
+
+func TestSMTPDataIdleDeadlineRefreshesDuringActiveUpload(t *testing.T) {
+	acceptor := &testAcceptor{}
+	server := NewServer("127.0.0.1:0", acceptor, nil)
+	server.timeouts.commandIdle = time.Second
+	server.timeouts.dataIdle = 500 * time.Millisecond
+
+	serverConn, clientConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		server.handleConnection(serverConn)
+		close(done)
+	}()
+	defer clientConn.Close()
+
+	reader := bufio.NewReader(clientConn)
+	assertCode(t, readReply(t, reader), "220")
+	writeCommand(t, clientConn, "EHLO active-upload.example")
+	assertCode(t, readReply(t, reader), "250")
+	writeCommand(t, clientConn, "MAIL FROM:<sender@example.com>")
+	assertCode(t, readReply(t, reader), "250")
+	writeCommand(t, clientConn, "RCPT TO:<recipient@example.net>")
+	assertCode(t, readReply(t, reader), "250")
+	writeCommand(t, clientConn, "DATA")
+	assertCode(t, readReply(t, reader), "354")
+
+	// The complete upload takes longer than the DATA idle timeout, but each
+	// interval between lines remains comfortably below that timeout.
+	lines := []string{
+		"Subject: Active DATA upload",
+		"",
+		"first body line",
+		"second body line",
+		"third body line",
+		".",
+	}
+	uploadStarted := time.Now()
+	for i, line := range lines {
+		writeCommand(t, clientConn, line)
+		if i < len(lines)-1 {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	if elapsed := time.Since(uploadStarted); elapsed <= server.timeouts.dataIdle {
+		t.Fatalf("upload duration = %v, want longer than DATA idle timeout %v", elapsed, server.timeouts.dataIdle)
+	}
+
+	assertCode(t, readReply(t, reader), "250")
+	writeCommand(t, clientConn, "QUIT")
+	assertCode(t, readReply(t, reader), "221")
+	_ = clientConn.Close()
+	<-done
+
+	if acceptor.calls != 1 {
+		t.Fatalf("message acceptor calls = %d, want 1", acceptor.calls)
+	}
+	if !strings.Contains(string(acceptor.input.RawMessage), "third body line") {
+		t.Fatalf("accepted message = %q, want final DATA body line", acceptor.input.RawMessage)
+	}
+}
+
+func TestSubmissionAuthenticationExchangeHasIndependentTimeout(t *testing.T) {
+	server, err := NewSubmissionServer("127.0.0.1:0", &testAcceptor{}, nil, testTLSConfig(t), testAuthenticator{})
+	if err != nil {
+		t.Fatalf("NewSubmissionServer() error = %v", err)
+	}
+	server.timeouts.commandIdle = time.Second
+	server.timeouts.authentication = 50 * time.Millisecond
+
+	serverConn, clientConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		server.handleConnection(serverConn)
+		close(done)
+	}()
+	defer clientConn.Close()
+
+	reader := bufio.NewReader(clientConn)
+	assertCode(t, readReply(t, reader), "220")
+	writeCommand(t, clientConn, "EHLO auth-timeout.example")
+	readReply(t, reader)
+	writeCommand(t, clientConn, "STARTTLS")
+	assertCode(t, readReply(t, reader), "220")
+
+	tlsClient := tls.Client(clientConn, &tls.Config{
+		InsecureSkipVerify: true, // Test certificate is self-signed.
+		MinVersion:         tls.VersionTLS12,
+	})
+	handshakeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := tlsClient.HandshakeContext(handshakeCtx); err != nil {
+		t.Fatalf("TLS handshake: %v", err)
+	}
+	reader = bufio.NewReader(tlsClient)
+	writeCommand(t, tlsClient, "EHLO auth-timeout.example")
+	readReply(t, reader)
+	writeCommand(t, tlsClient, "AUTH LOGIN")
+	assertCode(t, readReply(t, reader), "334")
+
+	// No username is sent. The AUTH exchange should time out independently
+	// and return to the normal command-idle timeout for the next command.
+	_ = tlsClient.SetReadDeadline(time.Now().Add(time.Second))
+	assertCode(t, readReply(t, reader), "501")
+	_ = tlsClient.SetReadDeadline(time.Time{})
+	writeCommand(t, tlsClient, "NOOP")
+	assertCode(t, readReply(t, reader), "250")
+	writeCommand(t, tlsClient, "QUIT")
+	assertCode(t, readReply(t, reader), "221")
+	_ = tlsClient.Close()
+	<-done
+}
+
+func TestSubmissionTLSHandshakeHasIndependentTimeout(t *testing.T) {
+	server, err := NewSubmissionServer("127.0.0.1:0", &testAcceptor{}, nil, testTLSConfig(t), testAuthenticator{})
+	if err != nil {
+		t.Fatalf("NewSubmissionServer() error = %v", err)
+	}
+	server.timeouts.commandIdle = time.Second
+	server.timeouts.tlsHandshake = 50 * time.Millisecond
+
+	serverConn, clientConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		server.handleConnection(serverConn)
+		close(done)
+	}()
+	defer clientConn.Close()
+
+	reader := bufio.NewReader(clientConn)
+	assertCode(t, readReply(t, reader), "220")
+	writeCommand(t, clientConn, "EHLO tls-timeout.example")
+	readReply(t, reader)
+	writeCommand(t, clientConn, "STARTTLS")
+	assertCode(t, readReply(t, reader), "220")
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("server did not enforce the STARTTLS handshake timeout")
+	}
+}
+
 func TestSubmissionFailsClosedWhenAuthRateLimiterUnavailable(t *testing.T) {
 	limiter := authAttemptLimiterFunc(func(context.Context, string, string, int, int, time.Duration) (bool, error) {
 		return false, errors.New("Redis unavailable")
