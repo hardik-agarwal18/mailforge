@@ -143,7 +143,10 @@ func Parse(raw []byte) (Report, error) {
 		return Report{}, err
 	}
 	if remoteMTA == "" {
-		remoteMTA, _ = optionalField(perMessage, "Remote-MTA")
+		remoteMTA, err = optionalField(perMessage, "Remote-MTA")
+		if err != nil {
+			return Report{}, err
+		}
 	}
 	reportingMTA, err := requiredField(perMessage, "Reporting-MTA")
 	if err != nil {

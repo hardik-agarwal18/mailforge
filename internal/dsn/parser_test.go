@@ -1,6 +1,9 @@
 package dsn
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 const validReport = "From: Mail Delivery Subsystem <mailer-daemon@example.net>\r\n" +
 	"Message-ID: <dsn-1@example.net>\r\n" +
@@ -76,5 +79,78 @@ func TestParseAcceptsQuotedFinalRecipient(t *testing.T) {
 	}
 	if report.FinalRecipient != `"alice smith"@example.com` {
 		t.Fatalf("FinalRecipient = %q", report.FinalRecipient)
+	}
+}
+
+func TestParseRejectsDuplicatePerMessageRemoteMTAFallback(t *testing.T) {
+	text := replaceOnce(
+		validReport,
+		"Remote-MTA: dns; mx.example.com\r\n",
+		"",
+	)
+	text = replaceOnce(
+		text,
+		"Reporting-MTA: dns; mx.example.net\r\n",
+		"Reporting-MTA: dns; mx.example.net\r\n"+
+			"Remote-MTA: dns; mx1.example.net\r\n"+
+			"Remote-MTA: dns; mx2.example.net\r\n",
+	)
+
+	_, err := Parse([]byte(text))
+	if !errors.Is(err, ErrInvalidReport) {
+		t.Fatalf("Parse() error = %v, want ErrInvalidReport", err)
+	}
+}
+
+func TestParseAcceptsPerMessageRemoteMTAFallback(t *testing.T) {
+	text := replaceOnce(
+		validReport,
+		"Remote-MTA: dns; mx.example.com\r\n",
+		"",
+	)
+	text = replaceOnce(
+		text,
+		"Reporting-MTA: dns; mx.example.net\r\n",
+		"Reporting-MTA: dns; mx.example.net\r\n"+
+			"Remote-MTA: dns; fallback.example.net\r\n",
+	)
+
+	report, err := Parse([]byte(text))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if report.RemoteMTA != "dns; fallback.example.net" {
+		t.Fatalf("RemoteMTA = %q, want fallback value", report.RemoteMTA)
+	}
+}
+
+func TestParsePrefersRecipientRemoteMTA(t *testing.T) {
+	text := replaceOnce(
+		validReport,
+		"Reporting-MTA: dns; mx.example.net\r\n",
+		"Reporting-MTA: dns; mx.example.net\r\n"+
+			"Remote-MTA: dns; fallback.example.net\r\n",
+	)
+
+	report, err := Parse([]byte(text))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if report.RemoteMTA != "dns; mx.example.com" {
+		t.Fatalf("RemoteMTA = %q, want recipient-level value", report.RemoteMTA)
+	}
+}
+
+func TestParseRejectsDuplicateRecipientRemoteMTA(t *testing.T) {
+	text := replaceOnce(
+		validReport,
+		"Remote-MTA: dns; mx.example.com\r\n",
+		"Remote-MTA: dns; mx.example.com\r\n"+
+			"Remote-MTA: dns; duplicate.example.net\r\n",
+	)
+
+	_, err := Parse([]byte(text))
+	if !errors.Is(err, ErrInvalidReport) {
+		t.Fatalf("Parse() error = %v, want ErrInvalidReport", err)
 	}
 }
