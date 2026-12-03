@@ -167,6 +167,18 @@ SMTP submission listens on `127.0.0.1:1587` with the sample `.env`. The local in
 
 For operations and recovery procedures, see [Operations](docs/operations.md). For ambiguous recipient outcomes, see [Delivery reconciliation](docs/delivery-reconciliation.md). For performance measurements, see [Benchmarking](docs/benchmarking.md).
 
+## Dockerized local application
+
+The repository now includes a multi-stage `Dockerfile` that builds all Go
+commands into one non-root runtime image. Docker Compose starts the SMTP
+submission server, outbox publisher, and delivery worker as separate containers
+from that same image, alongside local PostgreSQL, Redis, and Mailpit.
+
+Follow [Docker deployment](docs/docker.md) for image build, migration, startup,
+health checks, and local SMTP testing. This local stack deliberately overrides
+managed Neon/Upstash URLs with the isolated Compose PostgreSQL and Redis
+services.
+
 ## Automated worker-scaling experiment
 
 On Windows Git Bash, use `./scripts/run-worker-scaling.bash` to run the actual
