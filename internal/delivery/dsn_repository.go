@@ -18,6 +18,7 @@ import (
 var (
 	ErrDSNRecipientMismatch = errors.New("DSN recipient does not match the VERP recipient")
 	ErrDSNRecipientMissing  = errors.New("DSN recipient does not exist")
+	ErrDSNAttemptMismatch   = errors.New("DSN VERP attempt does not match recipient delivery history")
 )
 
 type DSNProcessResult struct {
@@ -40,10 +41,13 @@ func (r *Repository) ProcessDSN(
 	if generator == nil {
 		return DSNProcessResult{}, errors.New("bounce address generator is required")
 	}
-	recipientID, err := generator.RecipientID(envelopeRecipient)
+	identity, err := generator.DecodeAddress(envelopeRecipient)
 	if err != nil {
 		return DSNProcessResult{}, fmt.Errorf("verify DSN VERP address: %w", err)
 	}
+
+	recipientID := identity.RecipientID
+	reportAttempt := identity.AttemptNumber
 	if err := dsn.ValidateReportSize(rawReport); err != nil {
 		return DSNProcessResult{}, err
 	}
@@ -57,22 +61,39 @@ func (r *Repository) ProcessDSN(
 	defer tx.Rollback(context.Background())
 
 	var email, currentStatus string
+	var currentAttempts int
 	var finalDeliveryConfirmed bool
 	var operatorReconciled bool
+
 	err = tx.QueryRow(ctx, `
-		SELECT
-			r.email,
-			r.status,
-			r.final_delivery_confirmed_at IS NOT NULL,
-			EXISTS (
-				SELECT 1
-				FROM delivery_reconciliations dr
-				WHERE dr.recipient_id = r.id
-			)
-		FROM recipients r
-		WHERE r.id = $1::uuid
-		FOR UPDATE OF r
-	`, recipientID).Scan(&email, &currentStatus, &finalDeliveryConfirmed, &operatorReconciled)
+    SELECT
+        r.email,
+        r.status,
+        r.attempts,
+        r.final_delivery_confirmed_at IS NOT NULL,
+        EXISTS (
+            SELECT 1
+            FROM delivery_reconciliations dr
+            WHERE dr.recipient_id = r.id
+              AND (
+                  dr.attempt_number IS NULL
+                  OR (
+                      dr.attempt_number = $2
+                      AND dr.decision = 'accepted'
+                  )
+              )
+        )
+    FROM recipients r
+    WHERE r.id = $1::uuid
+    FOR UPDATE OF r
+`, recipientID, reportAttempt).Scan(
+		&email,
+		&currentStatus,
+		&currentAttempts,
+		&finalDeliveryConfirmed,
+		&operatorReconciled,
+	)
+
 	if errors.Is(err, pgx.ErrNoRows) {
 		return DSNProcessResult{}, ErrDSNRecipientMissing
 	}
@@ -80,16 +101,31 @@ func (r *Repository) ProcessDSN(
 		return DSNProcessResult{}, fmt.Errorf("load DSN recipient: %w", err)
 	}
 
+	if reportAttempt > currentAttempts {
+		return DSNProcessResult{}, fmt.Errorf(
+			"%w: token attempt %d is ahead of recipient attempt %d",
+			ErrDSNAttemptMismatch,
+			reportAttempt,
+			currentAttempts,
+		)
+	}
+
+	attemptIsCurrent := reportAttempt > 0 && reportAttempt == currentAttempts
+
 	// A previously committed byte-identical report must be acknowledged before
 	// strict parsing so retries from an older parser version remain idempotent.
 	// The recipient row lock serializes first-time processing for this recipient.
 	var duplicateAction, duplicateStatus string
 	err = tx.QueryRow(ctx, `
-		SELECT action, enhanced_status_code
-		FROM processed_dsn_reports
-		WHERE recipient_id = $1::uuid
-		  AND report_sha256 = $2
-	`, recipientID, reportHashHex).Scan(&duplicateAction, &duplicateStatus)
+    SELECT action, enhanced_status_code
+    FROM processed_dsn_reports
+    WHERE recipient_id = $1::uuid
+      AND attempt_number = $2
+      AND report_sha256 = $3
+`, recipientID, reportAttempt, reportHashHex).Scan(
+		&duplicateAction,
+		&duplicateStatus,
+	)
 	if err == nil {
 		if err := tx.Commit(ctx); err != nil {
 			return DSNProcessResult{}, fmt.Errorf("commit duplicate DSN: %w", err)
@@ -121,16 +157,22 @@ func (r *Repository) ProcessDSN(
 
 	var reportID string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO processed_dsn_reports (
-			recipient_id, report_sha256, message_id, final_recipient,
-			action, enhanced_status_code, diagnostic, reporting_mta,
-			remote_mta, original_envelope_id
-		)
-		VALUES ($1::uuid, $2, NULLIF($3, ''), $4, $5, $6, NULLIF($7, ''), NULLIF($8, ''), NULLIF($9, ''), NULLIF($10, ''))
-		ON CONFLICT (recipient_id, report_sha256) DO NOTHING
-		RETURNING id::text
-	`, recipientID, reportHashHex, report.MessageID, report.FinalRecipient, report.Action, report.Status,
-		report.DiagnosticCode, report.ReportingMTA, report.RemoteMTA, report.OriginalEnvelopeID).Scan(&reportID)
+    INSERT INTO processed_dsn_reports (
+        recipient_id, attempt_number, report_sha256, message_id,
+        final_recipient, action, enhanced_status_code, diagnostic,
+        reporting_mta, remote_mta, original_envelope_id
+    )
+    VALUES (
+        $1::uuid, $2, $3, NULLIF($4, ''), $5, $6, $7,
+        NULLIF($8, ''), NULLIF($9, ''), NULLIF($10, ''), NULLIF($11, '')
+    )
+    ON CONFLICT (recipient_id, attempt_number, report_sha256) DO NOTHING
+    RETURNING id::text
+`, recipientID, reportAttempt, reportHashHex,
+		report.MessageID, report.FinalRecipient, report.Action, report.Status,
+		report.DiagnosticCode, report.ReportingMTA, report.RemoteMTA,
+		report.OriginalEnvelopeID).Scan(&reportID)
+
 	if errors.Is(err, pgx.ErrNoRows) {
 		if err := tx.Commit(ctx); err != nil {
 			return DSNProcessResult{}, fmt.Errorf("commit duplicate DSN: %w", err)
@@ -146,23 +188,40 @@ func (r *Repository) ProcessDSN(
 	eventType := "dsn_" + report.Action
 	switch report.Action {
 	case "failed":
-		if shouldApplyFailedDSN(currentStatus, finalDeliveryConfirmed, operatorReconciled) {
+		if attemptIsCurrent && shouldApplyFailedDSN(
+			currentStatus,
+			finalDeliveryConfirmed,
+			operatorReconciled,
+		) {
 			nextStatus = "bounced"
 			tag, updateErr := tx.Exec(ctx, `
-				UPDATE recipients
-				SET status = 'bounced', bounced_at = COALESCE(bounced_at, NOW()),
-				    next_attempt_at = NULL, delivery_lease_until = NULL,
-				    delivery_lease_token = NULL, last_enhanced_status_code = $2,
-				    last_error = NULLIF($3, ''), updated_at = NOW()
-				WHERE id = $1::uuid
-				  AND status IN ('pending', 'delivering', 'deferred', 'delivered', 'unknown')
-				  AND final_delivery_confirmed_at IS NULL
-				  AND NOT EXISTS (
-					SELECT 1
-					FROM delivery_reconciliations dr
-					WHERE dr.recipient_id = recipients.id
-				  )
-			`, recipientID, report.Status, truncateDiagnostic(report.DiagnosticCode))
+    UPDATE recipients
+    SET status = 'bounced',
+        bounced_at = COALESCE(bounced_at, NOW()),
+        next_attempt_at = NULL,
+        delivery_lease_until = NULL,
+        delivery_lease_token = NULL,
+        last_enhanced_status_code = $2,
+        last_error = NULLIF($3, ''),
+        updated_at = NOW()
+    WHERE id = $1::uuid
+      AND attempts = $4
+      AND status IN ('pending', 'delivering', 'deferred', 'delivered', 'unknown')
+      AND final_delivery_confirmed_at IS NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM delivery_reconciliations dr
+          WHERE dr.recipient_id = recipients.id
+            AND (
+                dr.attempt_number IS NULL
+                OR (
+                    dr.attempt_number = $4
+                    AND dr.decision = 'accepted'
+                )
+            )
+      )
+`, recipientID, report.Status, truncateDiagnostic(report.DiagnosticCode), reportAttempt)
+
 			if updateErr != nil {
 				return DSNProcessResult{}, fmt.Errorf("apply DSN failure to recipient: %w", updateErr)
 			}
@@ -172,7 +231,7 @@ func (r *Repository) ProcessDSN(
 				nextStatus = currentStatus
 			}
 		}
-		if isHardBounceStatus(report.Status) && !finalDeliveryConfirmed {
+		if attemptIsCurrent && isHardBounceStatus(report.Status) && !finalDeliveryConfirmed {
 			_, err = tx.Exec(ctx, `
 				INSERT INTO recipient_suppressions (
 					email, mailbox_key, reason, source, source_dsn_report_id, diagnostic
@@ -191,14 +250,22 @@ func (r *Repository) ProcessDSN(
 			result.Suppressed = true
 		}
 	case "delivered":
-		_, err = tx.Exec(ctx, `
-			UPDATE recipients
-			SET final_delivery_confirmed_at = COALESCE(final_delivery_confirmed_at, NOW()), updated_at = NOW()
-			WHERE id = $1::uuid
-			  AND status NOT IN ('bounced', 'unknown', 'suppressed')
-		`, recipientID)
-		if err != nil {
-			return DSNProcessResult{}, fmt.Errorf("record final delivery confirmation: %w", err)
+		if attemptIsCurrent {
+			_, err = tx.Exec(ctx, `
+            UPDATE recipients
+            SET final_delivery_confirmed_at =
+                    COALESCE(final_delivery_confirmed_at, NOW()),
+                updated_at = NOW()
+            WHERE id = $1::uuid
+              AND attempts = $2
+              AND status NOT IN ('bounced', 'unknown', 'suppressed')
+        `, recipientID, reportAttempt)
+
+			if err != nil {
+				return DSNProcessResult{}, fmt.Errorf(
+					"record final delivery confirmation: %w", err,
+				)
+			}
 		}
 	case "delayed", "relayed", "expanded":
 		// These DSN actions are useful audit information, but do not create a
@@ -206,12 +273,21 @@ func (r *Repository) ProcessDSN(
 	}
 
 	eventDiagnostic := truncateDiagnostic(report.DiagnosticCode)
-	if report.Action == "failed" && nextStatus == currentStatus {
-		const preservedNote = "DSN failure retained in history; recipient state preserved by transition policy"
-		if eventDiagnostic != "" {
-			eventDiagnostic += "; "
-		}
-		eventDiagnostic = truncateDiagnostic(eventDiagnostic + preservedNote)
+
+	if !attemptIsCurrent {
+		eventDiagnostic = appendDiagnosticNote(
+			eventDiagnostic,
+			fmt.Sprintf(
+				"DSN attempt %d is stale or legacy; current recipient attempt is %d; recipient state preserved by transition policy",
+				reportAttempt,
+				currentAttempts,
+			),
+		)
+	} else if report.Action == "failed" && nextStatus == currentStatus {
+		eventDiagnostic = appendDiagnosticNote(
+			eventDiagnostic,
+			"DSN failure retained in history; recipient state preserved by transition policy",
+		)
 	}
 
 	_, err = tx.Exec(ctx, `
@@ -257,6 +333,31 @@ func truncateDiagnostic(value string) string {
 		return value[:2000]
 	}
 	return value
+}
+
+func appendDiagnosticNote(diagnostic, note string) string {
+	const maxBytes = 2000
+
+	separator := "; "
+	available := maxBytes - len(note)
+
+	if diagnostic != "" {
+		available -= len(separator)
+	}
+
+	if available < 0 {
+		return truncateDiagnostic(note)
+	}
+
+	if len(diagnostic) > available {
+		diagnostic = diagnostic[:available]
+	}
+
+	if diagnostic == "" {
+		return truncateDiagnostic(note)
+	}
+
+	return diagnostic + separator + note
 }
 
 // SuppressionKey is exported for tests and administration tooling. It keeps

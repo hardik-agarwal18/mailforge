@@ -70,7 +70,10 @@ func (p *Processor) Process(
 
 	envelopeSender := job.Sender
 	if p.bounceAddressGenerator != nil {
-		envelopeSender, err = p.bounceAddressGenerator.AddressForRecipient(job.RecipientID)
+		envelopeSender, err = p.bounceAddressGenerator.AddressForAttempt(
+			job.RecipientID,
+			job.Attempts,
+		)
 		if err != nil {
 			return fmt.Errorf("generate recipient VERP return-path: %w", err)
 		}

@@ -165,8 +165,16 @@ func TestIntegrationProcessDSNConcurrentFirstTimeRequestsAreIdempotent(t *testin
 	defer cancel()
 
 	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+
+	if _, err := db.Exec(ctx, `
+    UPDATE recipients SET attempts = 1
+    WHERE id = $1::uuid
+`, recipientID); err != nil {
+		t.Fatalf("seed recipient attempt: %v", err)
+	}
+
 	generator := issue10BounceGenerator(t)
-	verp, err := generator.AddressForRecipient(recipientID)
+	verp, err := generator.AddressForAttempt(recipientID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

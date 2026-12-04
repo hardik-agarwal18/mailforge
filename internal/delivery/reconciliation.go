@@ -74,6 +74,11 @@ func (r *Repository) ReconcileUnknownRecipient(ctx context.Context, input Unknow
 	if currentStatus != "unknown" {
 		return fmt.Errorf("%w: current status is %q", ErrRecipientNotUnknown, currentStatus)
 	}
+	if attempts < 1 {
+		return fmt.Errorf(
+			"cannot reconcile recipient: no delivery attempt has been recorded",
+		)
+	}
 
 	nextStatus := "delivered"
 	eventType := "operator_reconciliation_accepted"
@@ -113,11 +118,13 @@ func (r *Repository) ReconcileUnknownRecipient(ctx context.Context, input Unknow
 	}
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO delivery_reconciliations (
-			recipient_id, decision, actor, database_role, reason, evidence, from_status, to_status
-		)
-		VALUES ($1::uuid, $2, $3, session_user, $4, NULLIF($5, ''), 'unknown', $6)
-	`, input.RecipientID, input.Decision, input.Actor, input.Reason, input.Evidence, nextStatus)
+    INSERT INTO delivery_reconciliations (
+        recipient_id, attempt_number, decision, actor,
+        database_role, reason, evidence, from_status, to_status
+    )
+    VALUES ($1::uuid, $2, $3, $4, session_user, $5, NULLIF($6, ''), 'unknown', $7)
+`, input.RecipientID, attempts, input.Decision, input.Actor,
+		input.Reason, input.Evidence, nextStatus)
 	if err != nil {
 		return fmt.Errorf("persist operator reconciliation audit: %w", err)
 	}

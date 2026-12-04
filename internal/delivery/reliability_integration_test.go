@@ -904,11 +904,17 @@ func TestIntegrationProcessDSNIsIdempotentAndSuppressesHardBounce(t *testing.T) 
 	defer cancel()
 
 	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	if _, err := db.Exec(ctx, `
+    UPDATE recipients SET attempts = 1
+    WHERE id = $1::uuid
+`, recipientID); err != nil {
+		t.Fatalf("seed recipient attempt: %v", err)
+	}
 	generator, err := bounce.NewGenerator("bounces.example.test", []byte(strings.Repeat("k", 32)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	verp, err := generator.AddressForRecipient(recipientID)
+	verp, err := generator.AddressForAttempt(recipientID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -945,7 +951,13 @@ func TestIntegrationProcessDSNIsIdempotentAndSuppressesHardBounce(t *testing.T) 
 	// send to the same mailbox. Idempotency must be scoped to recipient ID,
 	// not globally to the raw report hash.
 	secondRecipientID, _ := integrationCreateRecipient(t, ctx, db)
-	secondVERP, err := generator.AddressForRecipient(secondRecipientID)
+	if _, err := db.Exec(ctx, `
+    UPDATE recipients SET attempts = 1
+    WHERE id = $1::uuid
+`, secondRecipientID); err != nil {
+		t.Fatalf("seed second recipient attempt: %v", err)
+	}
+	secondVERP, err := generator.AddressForAttempt(secondRecipientID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
