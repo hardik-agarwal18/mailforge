@@ -129,6 +129,7 @@ func (r *Repository) ClaimRecipient(
 		var retryEventExists bool
 		var leaseExpired bool
 		var attempts int
+		var finalDeliveryConfirmed bool
 
 		// Lock the recipient while deciding whether this event is stale,
 		// scheduled, currently owned, or an abandoned in-flight delivery.
@@ -152,7 +153,8 @@ func (r *Repository) ClaimRecipient(
 					  AND o.status IN ('pending', 'publishing', 'published')
 				),
 				(r.delivery_lease_until IS NULL OR r.delivery_lease_until <= NOW()),
-				r.attempts
+				r.attempts,
+				r.final_delivery_confirmed_at IS NOT NULL
 			FROM recipients r
 			WHERE r.id = $1::uuid
 			FOR UPDATE OF r
@@ -164,6 +166,7 @@ func (r *Repository) ClaimRecipient(
 			&retryEventExists,
 			&leaseExpired,
 			&attempts,
+			&finalDeliveryConfirmed,
 		)
 
 		if errors.Is(lookupErr, pgx.ErrNoRows) {
@@ -187,7 +190,7 @@ func (r *Repository) ClaimRecipient(
 				return nil, ErrRecipientBusy
 			}
 			if leaseExpired {
-				if err := r.markExpiredDeliveryUnknown(ctx, tx, recipientID, attempts); err != nil {
+				if err := r.reconcileExpiredDeliveryLease(ctx, tx, recipientID, attempts, finalDeliveryConfirmed); err != nil {
 					return nil, err
 				}
 				if err := tx.Commit(ctx); err != nil {
@@ -322,34 +325,44 @@ func (r *Repository) suppressRecipientIfNeeded(ctx context.Context, tx pgx.Tx, r
 	return true, nil
 }
 
-// markExpiredDeliveryUnknown durably reconciles an abandoned SMTP attempt.
-// SMTP cannot provide exactly-once delivery: a worker may disappear after the
-// remote server accepted DATA but before PostgreSQL committed the result. The
-// safe choice is to stop automatic retries and require manual reconciliation.
-func (r *Repository) markExpiredDeliveryUnknown(
+// reconcileExpiredDeliveryLease resolves an abandoned SMTP attempt. A final-
+// delivery DSN is authoritative; without one, the SMTP outcome remains
+// ambiguous and automatic retry could duplicate the message.
+func (r *Repository) reconcileExpiredDeliveryLease(
 	ctx context.Context,
 	tx pgx.Tx,
 	recipientID string,
 	attempts int,
+	finalDeliveryConfirmed bool,
 ) error {
-	const diagnostic = "delivery lease expired while SMTP outcome was in flight; automatic retry suppressed to avoid duplicate delivery"
+	diagnostic := "delivery lease expired while SMTP outcome was in flight; automatic retry suppressed to avoid duplicate delivery"
+	nextStatus := "unknown"
+	attemptStatus := "unknown"
+	eventType := "lease_expired_ambiguous"
+	if finalDeliveryConfirmed {
+		diagnostic = "delivery lease expired before the worker committed its outcome; a final-delivery DSN had already confirmed delivery"
+		nextStatus = "delivered"
+		attemptStatus = "success"
+		eventType = "lease_expired_delivery_confirmed"
+	}
 
 	tag, err := tx.Exec(ctx, `
 		UPDATE recipients
 		SET
-			status = 'unknown',
+			status = $3,
 			next_attempt_at = NULL,
-			unknown_at = NOW(),
-			last_error = $2,
+			delivered_at = CASE WHEN $3 = 'delivered' THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END,
+			unknown_at = CASE WHEN $3 = 'unknown' THEN NOW() ELSE NULL END,
+			last_error = CASE WHEN $3 = 'delivered' THEN NULL ELSE $2 END,
 			delivery_lease_until = NULL,
 			delivery_lease_token = NULL,
 			updated_at = NOW()
 		WHERE id = $1::uuid
 		  AND status = 'delivering'
 		  AND (delivery_lease_until IS NULL OR delivery_lease_until <= NOW())
-	`, recipientID, diagnostic)
+	`, recipientID, diagnostic, nextStatus)
 	if err != nil {
-		return fmt.Errorf("mark expired delivery outcome unknown: %w", err)
+		return fmt.Errorf("reconcile expired delivery outcome: %w", err)
 	}
 	if tag.RowsAffected() != 1 {
 		return fmt.Errorf("recipient %s changed while reconciling expired delivery lease", recipientID)
@@ -360,8 +373,8 @@ func (r *Repository) markExpiredDeliveryUnknown(
 			INSERT INTO delivery_attempts (
 				recipient_id, attempt_number, status, response, attempted_at
 			)
-			VALUES ($1::uuid, $2, 'unknown', $3, NOW())
-		`, recipientID, attempts, diagnostic)
+			VALUES ($1::uuid, $2, $3, $4, NOW())
+		`, recipientID, attempts, attemptStatus, diagnostic)
 		if err != nil {
 			return fmt.Errorf("record abandoned delivery attempt: %w", err)
 		}
@@ -371,8 +384,8 @@ func (r *Repository) markExpiredDeliveryUnknown(
 		INSERT INTO delivery_status_events (
 			recipient_id, from_status, to_status, event_type, diagnostic
 		)
-		VALUES ($1::uuid, 'delivering', 'unknown', 'lease_expired_ambiguous', $2)
-	`, recipientID, diagnostic)
+		VALUES ($1::uuid, 'delivering', $3, $4, $2)
+	`, recipientID, diagnostic, nextStatus, eventType)
 	if err != nil {
 		return fmt.Errorf("record abandoned delivery status event: %w", err)
 	}

@@ -526,6 +526,82 @@ func TestIntegrationExpiredInFlightLeaseBecomesUnknownAfterOutcomeWriteFailure(t
 	}
 }
 
+func TestIntegrationExpiredLeaseWithFinalDeliveryConfirmationRecoversAsDelivered(t *testing.T) {
+	db := integrationPostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	repository := NewRepository(db)
+	claimed, err := repository.ClaimRecipient(ctx, recipientID)
+	if err != nil {
+		t.Fatalf("claim recipient: %v", err)
+	}
+	if claimed == nil || claimed.Attempts != 1 {
+		t.Fatalf("claimed delivery = %#v; want attempt 1", claimed)
+	}
+
+	// A destination-delivered DSN confirms final delivery but deliberately keeps
+	// an active SMTP worker's lease intact until that worker records its result.
+	generator, verp := newTestVERPForAttempt(t, recipientID, claimed.Attempts)
+	if _, err := repository.ProcessDSN(ctx, generator, verp, deliveredDSNReport()); err != nil {
+		t.Fatalf("process delivered DSN: %v", err)
+	}
+
+	if _, err := db.Exec(ctx, `
+		UPDATE recipients
+		SET delivery_lease_until = NOW() - INTERVAL '1 second'
+		WHERE id = $1::uuid AND status = 'delivering'
+	`, recipientID); err != nil {
+		t.Fatalf("expire confirmed delivery lease: %v", err)
+	}
+
+	// Replaying the event must recover the already-confirmed delivery instead
+	// of incorrectly turning it into an unresolved ambiguous outcome.
+	claimed, err = repository.ClaimRecipient(ctx, recipientID)
+	if err != nil {
+		t.Fatalf("recover expired confirmed lease: %v", err)
+	}
+	if claimed != nil {
+		t.Fatalf("ClaimRecipient returned a new job after confirmed delivery: %#v", claimed)
+	}
+
+	var status, attemptStatus, eventType, eventToStatus string
+	var confirmed, deliveredAtSet, leaseCleared bool
+	if err := db.QueryRow(ctx, `
+		SELECT r.status,
+		       r.final_delivery_confirmed_at IS NOT NULL,
+		       r.delivered_at IS NOT NULL,
+		       r.delivery_lease_until IS NULL AND r.delivery_lease_token IS NULL,
+		       a.status,
+		       e.event_type,
+		       e.to_status
+		FROM recipients r
+		JOIN delivery_attempts a
+		  ON a.recipient_id = r.id AND a.attempt_number = 1
+		JOIN delivery_status_events e
+		  ON e.recipient_id = r.id
+		 AND e.event_type = 'lease_expired_delivery_confirmed'
+		WHERE r.id = $1::uuid
+		LIMIT 1
+	`, recipientID).Scan(
+		&status,
+		&confirmed,
+		&deliveredAtSet,
+		&leaseCleared,
+		&attemptStatus,
+		&eventType,
+		&eventToStatus,
+	); err != nil {
+		t.Fatalf("read recovered delivery state: %v", err)
+	}
+	if status != "delivered" || !confirmed || !deliveredAtSet || !leaseCleared ||
+		attemptStatus != "success" || eventType != "lease_expired_delivery_confirmed" || eventToStatus != "delivered" {
+		t.Fatalf("recovered state = %s/confirmed=%t/delivered_at=%t/lease_cleared=%t/attempt=%s/event=%s/%s; want delivered/true/true/true/success/lease_expired_delivery_confirmed/delivered",
+			status, confirmed, deliveredAtSet, leaseCleared, attemptStatus, eventType, eventToStatus)
+	}
+}
+
 func TestIntegrationExpiredLeaseDuringActiveSMTPPreventsStaleWorkerCommit(t *testing.T) {
 	db := integrationPostgres(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
