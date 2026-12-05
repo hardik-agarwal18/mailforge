@@ -7,7 +7,7 @@ import (
 )
 
 type BounceAddressGenerator interface {
-	AddressForRecipient(recipientID string) (string, error)
+	AddressForAttempt(recipientID string, attemptNumber int) (string, error)
 }
 
 type Sender interface {

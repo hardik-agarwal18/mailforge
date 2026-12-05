@@ -68,3 +68,92 @@ func TestGeneratorRejectsWeakSecret(t *testing.T) {
 		t.Fatal("weak secret accepted")
 	}
 }
+
+func TestGeneratorAttemptRoundTrip(t *testing.T) {
+	g := testGenerator(t)
+	id := uuid.NewString()
+
+	address, err := g.AddressForAttempt(id, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	local, _, _ := strings.Cut(address, "@")
+	if len(local) > 64 {
+		t.Fatalf("VERP local-part length = %d, want <= 64", len(local))
+	}
+
+	got, err := g.DecodeAddress(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got.RecipientID != id {
+		t.Fatalf("RecipientID = %s, want %s", got.RecipientID, id)
+	}
+	if got.AttemptNumber != 2 || got.Legacy {
+		t.Fatalf("identity = %+v, want attempt 2 and non-legacy", got)
+	}
+}
+
+func TestGeneratorAttemptNumbersProduceDifferentAddresses(t *testing.T) {
+	g := testGenerator(t)
+	id := uuid.NewString()
+
+	first, err := g.AddressForAttempt(id, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := g.AddressForAttempt(id, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if first == second {
+		t.Fatal("different delivery attempts produced the same VERP address")
+	}
+}
+
+func TestGeneratorLegacyAddressRemainsVerifiable(t *testing.T) {
+	g := testGenerator(t)
+	id := uuid.NewString()
+
+	address, err := g.AddressForRecipient(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := g.DecodeAddress(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got.RecipientID != id || !got.Legacy || got.AttemptNumber != 0 {
+		t.Fatalf("legacy identity = %+v", got)
+	}
+}
+
+func TestGeneratorRejectsInvalidAttemptNumbers(t *testing.T) {
+	g := testGenerator(t)
+
+	for _, attempt := range []int{0, -1, maxAttemptNumber + 1} {
+		if _, err := g.AddressForAttempt(uuid.NewString(), attempt); err == nil {
+			t.Fatalf("AddressForAttempt accepted attempt %d", attempt)
+		}
+	}
+}
+
+func TestGeneratorMaximumAttemptFitsSMTPLocalPart(t *testing.T) {
+	g := testGenerator(t)
+
+	address, err := g.AddressForAttempt(uuid.NewString(), maxAttemptNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	local, _, _ := strings.Cut(address, "@")
+	if len(local) != 64 {
+		t.Fatalf("maximum-attempt local-part length = %d, want 64", len(local))
+	}
+}

@@ -1,6 +1,4 @@
-// Package bounce creates and verifies per-recipient VERP return paths.
-// The token contains a recipient identifier authenticated with an HMAC so a
-// DSN can be correlated without storing a separate token column per recipient.
+// Package bounce creates and verifies per-attempt VERP return paths.
 package bounce
 
 import (
@@ -10,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -18,8 +17,11 @@ import (
 )
 
 const (
-	macBytes = 16 // 128-bit tag; local-part remains below SMTP's 64-octet limit.
-	version  = "mailforge-verp-v1:"
+	macBytes           = 16
+	legacyVersion      = "mailforge-verp-v1:"
+	attemptVersion     = "mailforge-verp-v2:"
+	maxAttemptNumber   = 1<<31 - 1
+	maxAttemptTokenLen = 6
 )
 
 type Generator struct {
@@ -27,81 +29,204 @@ type Generator struct {
 	key    []byte
 }
 
+type RecipientIdentity struct {
+	RecipientID   string
+	AttemptNumber int
+	Legacy        bool
+}
+
 func NewGenerator(domain string, key []byte) (*Generator, error) {
 	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+
 	if _, err := emailaddr.ParseMailbox("bounce-check@" + domain); err != nil {
 		return nil, fmt.Errorf("invalid bounce domain: %w", err)
 	}
 	if len(key) < 32 {
 		return nil, errors.New("bounce HMAC key must contain at least 32 bytes")
 	}
-	return &Generator{domain: domain, key: append([]byte(nil), key...)}, nil
+
+	return &Generator{
+		domain: domain,
+		key:    append([]byte(nil), key...),
+	}, nil
 }
 
-// AddressForRecipient returns a unique, deterministic return-path for one
-// recipient. The signature prevents a token for one recipient being modified
-// to target another recipient.
+// AddressForRecipient generates the legacy recipient-only VERP format.
+// Keep this method for compatibility with previously generated addresses.
+// New delivery attempts must use AddressForAttempt.
 func (g *Generator) AddressForRecipient(recipientID string) (string, error) {
 	if g == nil {
 		return "", errors.New("bounce address generator is not configured")
 	}
+
 	id, err := uuid.Parse(recipientID)
 	if err != nil {
 		return "", fmt.Errorf("invalid recipient ID: %w", err)
 	}
+
 	compactID := hex.EncodeToString(id[:])
-	tag := g.sign(compactID)
-	local := "b+" + compactID + "." + base64.RawURLEncoding.EncodeToString(tag)
+	tag := g.sign(legacyVersion + compactID)
+
+	local := "b+" + compactID + "." +
+		base64.RawURLEncoding.EncodeToString(tag)
+
 	address := local + "@" + g.domain
 	if err := emailaddr.ValidateMailbox(address); err != nil {
 		return "", fmt.Errorf("generated invalid VERP address: %w", err)
 	}
+
 	return address, nil
 }
 
-// RecipientID verifies a VERP return-path and extracts its recipient UUID.
-func (g *Generator) RecipientID(address string) (string, error) {
+// AddressForAttempt generates a signed VERP address scoped to one delivery
+// attempt. The base36 attempt number keeps the local-part within SMTP's
+// 64-octet limit, including the maximum PostgreSQL INTEGER value.
+func (g *Generator) AddressForAttempt(
+	recipientID string,
+	attemptNumber int,
+) (string, error) {
 	if g == nil {
 		return "", errors.New("bounce address generator is not configured")
 	}
-	mailbox, err := emailaddr.ParseMailbox(address)
+	if attemptNumber <= 0 || attemptNumber > maxAttemptNumber {
+		return "", fmt.Errorf("invalid delivery attempt number: %d", attemptNumber)
+	}
+
+	id, err := uuid.Parse(recipientID)
 	if err != nil {
-		return "", fmt.Errorf("invalid bounce recipient: %w", err)
+		return "", fmt.Errorf("invalid recipient ID: %w", err)
 	}
-	if !strings.EqualFold(mailbox.Domain, g.domain) {
-		return "", errors.New("bounce recipient domain does not match configured domain")
+
+	compactID := hex.EncodeToString(id[:])
+	attemptToken := strconv.FormatInt(int64(attemptNumber), 36)
+
+	if len(attemptToken) > maxAttemptTokenLen {
+		return "", errors.New("delivery attempt token exceeds VERP limit")
 	}
-	if !strings.HasPrefix(mailbox.Local, "b+") {
-		return "", errors.New("bounce recipient has an invalid VERP prefix")
+
+	payload := compactID + "." + attemptToken
+	tag := g.sign(attemptVersion + payload)
+
+	local := "b+" + payload + "." +
+		base64.RawURLEncoding.EncodeToString(tag)
+
+	if len(local) > 64 {
+		return "", errors.New("generated VERP local-part exceeds 64 octets")
 	}
-	parts := strings.Split(strings.TrimPrefix(mailbox.Local, "b+"), ".")
-	if len(parts) != 2 || len(parts[0]) != 32 {
-		return "", errors.New("bounce recipient has an invalid VERP token")
+
+	address := local + "@" + g.domain
+	if err := emailaddr.ValidateMailbox(address); err != nil {
+		return "", fmt.Errorf("generated invalid VERP address: %w", err)
 	}
-	idBytes, err := hex.DecodeString(parts[0])
-	if err != nil || len(idBytes) != 16 {
-		return "", errors.New("bounce recipient contains an invalid recipient identifier")
-	}
-	providedTag, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil || len(providedTag) != macBytes {
-		return "", errors.New("bounce recipient contains an invalid signature")
-	}
-	expectedTag := g.sign(parts[0])
-	if !hmac.Equal(providedTag, expectedTag) {
-		return "", errors.New("bounce recipient signature is invalid")
-	}
-	id, err := uuid.FromBytes(idBytes)
-	if err != nil {
-		return "", fmt.Errorf("decode recipient identifier: %w", err)
-	}
-	return id.String(), nil
+
+	return address, nil
 }
 
-func (g *Generator) Domain() string { return g.domain }
+// DecodeAddress verifies a legacy or attempt-scoped VERP address.
+func (g *Generator) DecodeAddress(address string) (RecipientIdentity, error) {
+	if g == nil {
+		return RecipientIdentity{}, errors.New("bounce address generator is not configured")
+	}
 
-func (g *Generator) sign(compactID string) []byte {
+	mailbox, err := emailaddr.ParseMailbox(address)
+	if err != nil {
+		return RecipientIdentity{}, fmt.Errorf("invalid bounce recipient: %w", err)
+	}
+	if !strings.EqualFold(mailbox.Domain, g.domain) {
+		return RecipientIdentity{}, errors.New("bounce recipient domain does not match configured domain")
+	}
+	if !strings.HasPrefix(mailbox.Local, "b+") {
+		return RecipientIdentity{}, errors.New("bounce recipient has an invalid VERP prefix")
+	}
+
+	parts := strings.Split(strings.TrimPrefix(mailbox.Local, "b+"), ".")
+	if len(parts) != 2 && len(parts) != 3 {
+		return RecipientIdentity{}, errors.New("bounce recipient has an invalid VERP token")
+	}
+
+	compactID := parts[0]
+	if len(compactID) != 32 {
+		return RecipientIdentity{}, errors.New("bounce recipient has an invalid recipient identifier")
+	}
+
+	idBytes, err := hex.DecodeString(compactID)
+	if err != nil || len(idBytes) != 16 {
+		return RecipientIdentity{}, errors.New("bounce recipient contains an invalid recipient identifier")
+	}
+
+	var (
+		attemptNumber int
+		legacy        bool
+		signingInput  string
+		signature     string
+	)
+
+	switch len(parts) {
+	case 2:
+		// V1 has no attempt correlation. It remains verifiable, but callers
+		// must not use it to mutate the state of a particular attempt.
+		legacy = true
+		signingInput = legacyVersion + compactID
+		signature = parts[1]
+
+	case 3:
+		attemptToken := parts[1]
+		if attemptToken == "" || len(attemptToken) > maxAttemptTokenLen {
+			return RecipientIdentity{}, errors.New("bounce recipient has an invalid attempt number")
+		}
+
+		parsed, err := strconv.ParseInt(attemptToken, 36, 32)
+		if err != nil || parsed <= 0 || parsed > maxAttemptNumber {
+			return RecipientIdentity{}, errors.New("bounce recipient has an invalid attempt number")
+		}
+		if strconv.FormatInt(parsed, 36) != attemptToken {
+			return RecipientIdentity{}, errors.New("bounce recipient has a non-canonical attempt number")
+		}
+
+		attemptNumber = int(parsed)
+		signingInput = attemptVersion + compactID + "." + attemptToken
+		signature = parts[2]
+	}
+
+	providedTag, err := base64.RawURLEncoding.DecodeString(signature)
+	if err != nil || len(providedTag) != macBytes {
+		return RecipientIdentity{}, errors.New("bounce recipient contains an invalid signature")
+	}
+
+	expectedTag := g.sign(signingInput)
+	if !hmac.Equal(providedTag, expectedTag) {
+		return RecipientIdentity{}, errors.New("bounce recipient signature is invalid")
+	}
+
+	id, err := uuid.FromBytes(idBytes)
+	if err != nil {
+		return RecipientIdentity{}, fmt.Errorf("decode recipient identifier: %w", err)
+	}
+
+	return RecipientIdentity{
+		RecipientID:   id.String(),
+		AttemptNumber: attemptNumber,
+		Legacy:        legacy,
+	}, nil
+}
+
+// RecipientID remains available to callers that only need to verify the
+// recipient portion of a VERP address.
+func (g *Generator) RecipientID(address string) (string, error) {
+	identity, err := g.DecodeAddress(address)
+	if err != nil {
+		return "", err
+	}
+	return identity.RecipientID, nil
+}
+
+func (g *Generator) Domain() string {
+	return g.domain
+}
+
+func (g *Generator) sign(value string) []byte {
 	mac := hmac.New(sha256.New, g.key)
-	_, _ = mac.Write([]byte(version + compactID))
+	_, _ = mac.Write([]byte(value))
 	return mac.Sum(nil)[:macBytes]
 }
 

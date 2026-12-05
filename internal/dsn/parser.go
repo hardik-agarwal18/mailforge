@@ -15,6 +15,7 @@ import (
 	"net/textproto"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"mailforge/internal/emailaddr"
 )
@@ -255,8 +256,16 @@ func optionalMailboxField(header textproto.MIMEHeader, name string) (string, err
 }
 
 func truncate(value string, max int) string {
-	if len(value) > max {
-		return value[:max]
+	if max <= 0 {
+		return ""
 	}
-	return value
+	if len(value) <= max {
+		return value
+	}
+
+	cut := max
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
 }
