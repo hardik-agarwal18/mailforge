@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -176,6 +177,210 @@ func TestIntegrationLateFailedDSNAfterOperatorReconciliationPreservesDecision(t 
 	}
 	if auditRows != 1 {
 		t.Fatalf("reconciliation audit rows = %d, want 1", auditRows)
+	}
+}
+
+func TestIntegrationDeliveredDSNResolvesAndStopsRetry(t *testing.T) {
+	db := integrationPostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repository := NewRepository(db)
+	for _, initialStatus := range []string{"deferred", "unknown"} {
+		t.Run(initialStatus, func(t *testing.T) {
+			recipientID, _ := integrationCreateRecipient(t, ctx, db)
+			if _, err := db.Exec(ctx, `
+				UPDATE recipients
+				SET status = $2,
+				    attempts = 1,
+				    next_attempt_at = CASE WHEN $2 = 'deferred' THEN NOW() ELSE NULL END,
+				    unknown_at = CASE WHEN $2 = 'unknown' THEN NOW() ELSE NULL END
+				WHERE id = $1::uuid
+			`, recipientID, initialStatus); err != nil {
+				t.Fatalf("seed %s recipient: %v", initialStatus, err)
+			}
+
+			generator, verp := newTestVERPForAttempt(t, recipientID, 1)
+			result, err := repository.ProcessDSN(ctx, generator, verp, deliveredDSNReport())
+			if err != nil {
+				t.Fatalf("ProcessDSN(): %v", err)
+			}
+			if result.Duplicate || result.Action != "delivered" {
+				t.Fatalf("ProcessDSN() result = %#v, want a newly processed delivered report", result)
+			}
+
+			var status string
+			var deliveredAt, finalConfirmed, nextAttemptCleared, leaseCleared bool
+			if err := db.QueryRow(ctx, `
+				SELECT status,
+				       delivered_at IS NOT NULL,
+				       final_delivery_confirmed_at IS NOT NULL,
+				       next_attempt_at IS NULL,
+				       delivery_lease_until IS NULL AND delivery_lease_token IS NULL
+				FROM recipients
+				WHERE id = $1::uuid
+			`, recipientID).Scan(
+				&status, &deliveredAt, &finalConfirmed, &nextAttemptCleared, &leaseCleared,
+			); err != nil {
+				t.Fatal(err)
+			}
+			if status != "delivered" || !deliveredAt || !finalConfirmed || !nextAttemptCleared || !leaseCleared {
+				t.Fatalf("state = status:%q delivered_at:%t final_confirmed:%t next_attempt_cleared:%t lease_cleared:%t",
+					status, deliveredAt, finalConfirmed, nextAttemptCleared, leaseCleared)
+			}
+
+			var fromStatus, toStatus, eventType string
+			if err := db.QueryRow(ctx, `
+				SELECT from_status, to_status, event_type
+				FROM delivery_status_events
+				WHERE recipient_id = $1::uuid
+				ORDER BY created_at DESC, id DESC
+				LIMIT 1
+			`, recipientID).Scan(&fromStatus, &toStatus, &eventType); err != nil {
+				t.Fatal(err)
+			}
+			if fromStatus != initialStatus || toStatus != "delivered" || eventType != "dsn_delivered" {
+				t.Fatalf("event = %q -> %q (%s), want %q -> delivered (dsn_delivered)",
+					fromStatus, toStatus, eventType, initialStatus)
+			}
+
+			claimed, err := repository.ClaimRecipient(ctx, recipientID)
+			if err != nil {
+				t.Fatalf("ClaimRecipient() after final delivery confirmation: %v", err)
+			}
+			if claimed != nil {
+				t.Fatalf("ClaimRecipient() returned %#v after final delivery confirmation", claimed)
+			}
+		})
+	}
+}
+
+func TestIntegrationLateFailedDSNDoesNotCancelAuthorizedRetry(t *testing.T) {
+	db := integrationPostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	if _, err := db.Exec(ctx, `
+		UPDATE recipients
+		SET status = 'unknown', unknown_at = NOW(), attempts = 1
+		WHERE id = $1::uuid
+	`, recipientID); err != nil {
+		t.Fatalf("seed ambiguous recipient: %v", err)
+	}
+
+	repository := NewRepository(db)
+	if err := repository.ReconcileUnknownRecipient(ctx, UnknownReconciliation{
+		RecipientID: recipientID,
+		Decision:    "retry",
+		Actor:       "oncall@example.test",
+		Reason:      "Verified remote MTA did not accept the message",
+		Evidence:    "INC-ISSUE-4 / relay logs",
+	}); err != nil {
+		t.Fatalf("reconcile retry: %v", err)
+	}
+
+	generator, verp := newTestVERPForAttempt(t, recipientID, 1)
+	result, err := repository.ProcessDSN(ctx, generator, verp, failedHardBounceDSNReport())
+	if err != nil {
+		t.Fatalf("ProcessDSN() after retry reconciliation: %v", err)
+	}
+	if result.Duplicate || result.Suppressed {
+		t.Fatalf("ProcessDSN() result = %#v, want history-only report that preserves the authorized retry", result)
+	}
+
+	var status string
+	var retryStillScheduled bool
+	if err := db.QueryRow(ctx, `
+		SELECT status, next_attempt_at IS NOT NULL
+		FROM recipients
+		WHERE id = $1::uuid
+	`, recipientID).Scan(&status, &retryStillScheduled); err != nil {
+		t.Fatal(err)
+	}
+	if status != "deferred" || !retryStillScheduled {
+		t.Fatalf("recipient state = %q retry_scheduled=%t; want deferred/true", status, retryStillScheduled)
+	}
+
+	var suppressions, retryEvents int
+	if err := db.QueryRow(ctx, `
+		SELECT COUNT(*)::integer
+		FROM recipient_suppressions
+		WHERE mailbox_key = 'recipient@example.test'
+	`).Scan(&suppressions); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(ctx, `
+		SELECT COUNT(*)::integer
+		FROM outbox_events
+		WHERE aggregate_id = $1::uuid
+		  AND event_type = 'recipient.delivery_requested'
+		  AND idempotency_key = 'recipient.delivery_requested:' || $1::text || ':2'
+	`, recipientID).Scan(&retryEvents); err != nil {
+		t.Fatal(err)
+	}
+	if suppressions != 0 || retryEvents != 1 {
+		t.Fatalf("suppression rows=%d retry events=%d; want 0/1", suppressions, retryEvents)
+	}
+
+	assertLatestDSNStatusEvent(t, ctx, db, recipientID, "deferred", "deferred")
+}
+
+func TestIntegrationPreservedDSNDiagnosticRemainsValidUTF8(t *testing.T) {
+	db := integrationPostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	if _, err := db.Exec(ctx, `
+		UPDATE recipients
+		SET status = 'unknown', unknown_at = NOW(), attempts = 1
+		WHERE id = $1::uuid
+	`, recipientID); err != nil {
+		t.Fatal(err)
+	}
+
+	repository := NewRepository(db)
+	if err := repository.ReconcileUnknownRecipient(ctx, UnknownReconciliation{
+		RecipientID: recipientID,
+		Decision:    "accepted",
+		Actor:       "oncall@example.test",
+		Reason:      "Remote MTA logs confirm next-hop acceptance",
+		Evidence:    "INC-ISSUE-4 / relay acceptance log",
+	}); err != nil {
+		t.Fatalf("reconcile accepted: %v", err)
+	}
+
+	diagnostic := strings.Repeat("€", 650) // 1950 bytes, below the parser's 2000-byte limit.
+	rawReport := strings.Replace(
+		string(failedHardBounceDSNReport()),
+		"550 5.1.1 user unknown",
+		diagnostic,
+		1,
+	)
+	generator, verp := newTestVERPForAttempt(t, recipientID, 1)
+	if _, err := repository.ProcessDSN(ctx, generator, verp, []byte(rawReport)); err != nil {
+		t.Fatalf("ProcessDSN() with multibyte diagnostic: %v", err)
+	}
+
+	var eventDiagnostic string
+	if err := db.QueryRow(ctx, `
+		SELECT diagnostic
+		FROM delivery_status_events
+		WHERE recipient_id = $1::uuid
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1
+	`, recipientID).Scan(&eventDiagnostic); err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.ValidString(eventDiagnostic) {
+		t.Fatalf("stored diagnostic is not valid UTF-8")
+	}
+	if len(eventDiagnostic) > 2000 {
+		t.Fatalf("diagnostic is %d bytes, want <= 2000", len(eventDiagnostic))
+	}
+	if !strings.Contains(eventDiagnostic, "state preserved by transition policy") {
+		t.Fatalf("diagnostic note was lost: %q", eventDiagnostic)
 	}
 }
 

@@ -45,6 +45,7 @@ CREATE INDEX idx_delivery_reconciliations_recipient_attempt
 -- The previous uniqueness constraint cannot represent the same report
 -- being processed for multiple attempts of the same recipient.
 -- Fail before modifying the schema if such records exist.
+-- +goose StatementBegin
 DO $$
 BEGIN
     IF EXISTS (
@@ -58,6 +59,7 @@ BEGIN
     END IF;
 END
 $$;
+-- +goose StatementEnd
 
 DROP INDEX IF EXISTS idx_delivery_reconciliations_recipient_attempt;
 

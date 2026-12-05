@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -64,6 +65,7 @@ func (r *Repository) ProcessDSN(
 	var currentAttempts int
 	var finalDeliveryConfirmed bool
 	var operatorReconciled bool
+	var retryAuthorized bool
 
 	err = tx.QueryRow(ctx, `
     SELECT
@@ -79,9 +81,16 @@ func (r *Repository) ProcessDSN(
                   dr.attempt_number IS NULL
                   OR (
                       dr.attempt_number = $2
-                      AND dr.decision = 'accepted'
+                      AND dr.decision IN ('accepted', 'retry')
                   )
               )
+        ),
+        EXISTS (
+            SELECT 1
+            FROM delivery_reconciliations dr
+            WHERE dr.recipient_id = r.id
+              AND dr.attempt_number = $2
+              AND dr.decision = 'retry'
         )
     FROM recipients r
     WHERE r.id = $1::uuid
@@ -92,6 +101,7 @@ func (r *Repository) ProcessDSN(
 		&currentAttempts,
 		&finalDeliveryConfirmed,
 		&operatorReconciled,
+		&retryAuthorized,
 	)
 
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -216,7 +226,7 @@ func (r *Repository) ProcessDSN(
                 dr.attempt_number IS NULL
                 OR (
                     dr.attempt_number = $4
-                    AND dr.decision = 'accepted'
+                    AND dr.decision IN ('accepted', 'retry')
                 )
             )
       )
@@ -231,7 +241,7 @@ func (r *Repository) ProcessDSN(
 				nextStatus = currentStatus
 			}
 		}
-		if attemptIsCurrent && isHardBounceStatus(report.Status) && !finalDeliveryConfirmed {
+		if attemptIsCurrent && isHardBounceStatus(report.Status) && !finalDeliveryConfirmed && !retryAuthorized {
 			_, err = tx.Exec(ctx, `
 				INSERT INTO recipient_suppressions (
 					email, mailbox_key, reason, source, source_dsn_report_id, diagnostic
@@ -251,20 +261,31 @@ func (r *Repository) ProcessDSN(
 		}
 	case "delivered":
 		if attemptIsCurrent {
-			_, err = tx.Exec(ctx, `
+			tag, updateErr := tx.Exec(ctx, `
             UPDATE recipients
-            SET final_delivery_confirmed_at =
-                    COALESCE(final_delivery_confirmed_at, NOW()),
+            SET status = 'delivered',
+                delivered_at = COALESCE(delivered_at, NOW()),
+                final_delivery_confirmed_at = COALESCE(final_delivery_confirmed_at, NOW()),
+                next_attempt_at = NULL,
+                delivery_lease_until = NULL,
+                delivery_lease_token = NULL,
+                last_error = NULL,
                 updated_at = NOW()
             WHERE id = $1::uuid
               AND attempts = $2
-              AND status NOT IN ('bounced', 'unknown', 'suppressed')
+              AND status IN ('pending', 'delivering', 'deferred', 'delivered', 'unknown')
         `, recipientID, reportAttempt)
 
-			if err != nil {
+			if updateErr != nil {
 				return DSNProcessResult{}, fmt.Errorf(
-					"record final delivery confirmation: %w", err,
+					"apply final delivery confirmation: %w", updateErr,
 				)
+			}
+			if tag.RowsAffected() == 1 {
+				// A destination-delivered report is terminal for this recipient.
+				// Clear any scheduled retry or in-flight lease so the worker cannot
+				// submit the same message again after final delivery is confirmed.
+				nextStatus = "delivered"
 			}
 		}
 	case "delayed", "relayed", "expanded":
@@ -330,7 +351,7 @@ func isHardBounceStatus(status string) bool {
 
 func truncateDiagnostic(value string) string {
 	if len(value) > 2000 {
-		return value[:2000]
+		return truncateUTF8(value, 2000)
 	}
 	return value
 }
@@ -350,7 +371,7 @@ func appendDiagnosticNote(diagnostic, note string) string {
 	}
 
 	if len(diagnostic) > available {
-		diagnostic = diagnostic[:available]
+		diagnostic = truncateUTF8(diagnostic, available)
 	}
 
 	if diagnostic == "" {
@@ -358,6 +379,22 @@ func appendDiagnosticNote(diagnostic, note string) string {
 	}
 
 	return diagnostic + separator + note
+}
+
+// truncateUTF8 truncates a string without splitting a multi-byte UTF-8 code point.
+func truncateUTF8(value string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(value) <= maxBytes {
+		return value
+	}
+
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
 }
 
 // SuppressionKey is exported for tests and administration tooling. It keeps
