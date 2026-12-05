@@ -111,6 +111,45 @@ func (r *Repository) ProcessDSN(
 		return DSNProcessResult{}, fmt.Errorf("load DSN recipient: %w", err)
 	}
 
+	// The lock-taking query above may wait for an operator transaction. Under
+	// READ COMMITTED, its subqueries can still use the statement's earlier
+	// snapshot. Read the transition guards again in a new statement after the
+	// recipient lock has been acquired.
+	err = tx.QueryRow(ctx, `
+    SELECT
+        r.attempts,
+        r.final_delivery_confirmed_at IS NOT NULL,
+        EXISTS (
+            SELECT 1
+            FROM delivery_reconciliations dr
+            WHERE dr.recipient_id = r.id
+              AND (
+                  dr.attempt_number IS NULL
+                  OR (
+                      dr.attempt_number = $2
+                      AND dr.decision IN ('accepted', 'retry')
+                  )
+              )
+        ),
+        EXISTS (
+            SELECT 1
+            FROM delivery_reconciliations dr
+            WHERE dr.recipient_id = r.id
+              AND dr.attempt_number = $2
+              AND dr.decision = 'retry'
+        )
+    FROM recipients r
+    WHERE r.id = $1::uuid
+`, recipientID, reportAttempt).Scan(
+		&currentAttempts,
+		&finalDeliveryConfirmed,
+		&operatorReconciled,
+		&retryAuthorized,
+	)
+	if err != nil {
+		return DSNProcessResult{}, fmt.Errorf("reload DSN transition guards: %w", err)
+	}
+
 	if reportAttempt > currentAttempts {
 		return DSNProcessResult{}, fmt.Errorf(
 			"%w: token attempt %d is ahead of recipient attempt %d",
@@ -261,11 +300,24 @@ func (r *Repository) ProcessDSN(
 		}
 	case "delivered":
 		if attemptIsCurrent {
+			// Keep final-delivery evidence even when the recipient is already
+			// terminal. The status transition below remains separately guarded,
+			// so a late delivered report cannot reopen a bounced/suppressed row.
+			_, confirmErr := tx.Exec(ctx, `
+            UPDATE recipients
+            SET final_delivery_confirmed_at = COALESCE(final_delivery_confirmed_at, NOW()),
+                updated_at = NOW()
+            WHERE id = $1::uuid
+              AND attempts = $2
+        `, recipientID, reportAttempt)
+			if confirmErr != nil {
+				return DSNProcessResult{}, fmt.Errorf("record final delivery confirmation: %w", confirmErr)
+			}
+
 			tag, updateErr := tx.Exec(ctx, `
             UPDATE recipients
             SET status = 'delivered',
                 delivered_at = COALESCE(delivered_at, NOW()),
-                final_delivery_confirmed_at = COALESCE(final_delivery_confirmed_at, NOW()),
                 next_attempt_at = NULL,
                 delivery_lease_until = NULL,
                 delivery_lease_token = NULL,
