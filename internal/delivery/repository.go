@@ -227,6 +227,7 @@ func (r *Repository) ClaimRecipient(
 			status = 'delivering',
 			next_attempt_at = NULL,
 			attempts = attempts + 1,
+			final_delivery_confirmed_at = NULL,
 			last_attempt_at = NOW(),
 			delivery_lease_until = NOW() + make_interval(secs => $2::double precision),
 			delivery_lease_token = gen_random_uuid(),
@@ -522,6 +523,29 @@ func (r *Repository) recordOutcome(
 		return fmt.Errorf("begin delivery outcome transaction: %w", err)
 	}
 	defer tx.Rollback(context.Background())
+
+	// Serialize outcome persistence with DSN processing. A delivered DSN that
+	// arrives while SMTP is in flight records final confirmation without
+	// invalidating the worker's lease; this read lets the worker commit its
+	// attempt details while honoring that confirmation.
+	var currentAttempts int
+	var finalDeliveryConfirmed bool
+	err = tx.QueryRow(ctx, `
+		SELECT attempts, final_delivery_confirmed_at IS NOT NULL
+		FROM recipients
+		WHERE id = $1::uuid
+		FOR UPDATE
+	`, job.RecipientID).Scan(&currentAttempts, &finalDeliveryConfirmed)
+	if err != nil {
+		return fmt.Errorf("lock recipient before persisting delivery outcome: %w", err)
+	}
+	if currentAttempts != job.Attempts {
+		return fmt.Errorf("delivery attempt changed for recipient %s: worker attempt %d, current attempt %d", job.RecipientID, job.Attempts, currentAttempts)
+	}
+	if finalDeliveryConfirmed {
+		recipientStatus = "delivered"
+		retryAfter = 0
+	}
 
 	// A temporary SMTP response remains deferred until the configured queue
 	// lifetime or safety attempt limit is reached. This is local expiry policy,

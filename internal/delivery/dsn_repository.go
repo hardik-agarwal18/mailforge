@@ -63,6 +63,7 @@ func (r *Repository) ProcessDSN(
 
 	var email, currentStatus string
 	var currentAttempts int
+	var deliveryLeaseActive bool
 	var finalDeliveryConfirmed bool
 	var operatorReconciled bool
 	var retryAuthorized bool
@@ -72,6 +73,7 @@ func (r *Repository) ProcessDSN(
         r.email,
         r.status,
         r.attempts,
+        COALESCE(r.delivery_lease_until > NOW(), FALSE),
         r.final_delivery_confirmed_at IS NOT NULL,
         EXISTS (
             SELECT 1
@@ -99,6 +101,7 @@ func (r *Repository) ProcessDSN(
 		&email,
 		&currentStatus,
 		&currentAttempts,
+		&deliveryLeaseActive,
 		&finalDeliveryConfirmed,
 		&operatorReconciled,
 		&retryAuthorized,
@@ -299,10 +302,9 @@ func (r *Repository) ProcessDSN(
 			result.Suppressed = true
 		}
 	case "delivered":
-		if attemptIsCurrent {
-			// Keep final-delivery evidence even when the recipient is already
-			// terminal. The status transition below remains separately guarded,
-			// so a late delivered report cannot reopen a bounced/suppressed row.
+		// Once an operator has committed a retry for this attempt, a late
+		// delivered report is history only and must not cancel that retry.
+		if attemptIsCurrent && !retryAuthorized {
 			_, confirmErr := tx.Exec(ctx, `
             UPDATE recipients
             SET final_delivery_confirmed_at = COALESCE(final_delivery_confirmed_at, NOW()),
@@ -314,7 +316,11 @@ func (r *Repository) ProcessDSN(
 				return DSNProcessResult{}, fmt.Errorf("record final delivery confirmation: %w", confirmErr)
 			}
 
-			tag, updateErr := tx.Exec(ctx, `
+			// Do not revoke an active worker's lease. recordOutcome takes the
+			// same recipient lock and will observe the confirmation marker before
+			// persisting the worker's SMTP result and delivery_attempts row.
+			if currentStatus != "delivering" || !deliveryLeaseActive {
+				tag, updateErr := tx.Exec(ctx, `
             UPDATE recipients
             SET status = 'delivered',
                 delivered_at = COALESCE(delivered_at, NOW()),
@@ -328,16 +334,16 @@ func (r *Repository) ProcessDSN(
               AND status IN ('pending', 'delivering', 'deferred', 'delivered', 'unknown')
         `, recipientID, reportAttempt)
 
-			if updateErr != nil {
-				return DSNProcessResult{}, fmt.Errorf(
-					"apply final delivery confirmation: %w", updateErr,
-				)
-			}
-			if tag.RowsAffected() == 1 {
-				// A destination-delivered report is terminal for this recipient.
-				// Clear any scheduled retry or in-flight lease so the worker cannot
-				// submit the same message again after final delivery is confirmed.
-				nextStatus = "delivered"
+				if updateErr != nil {
+					return DSNProcessResult{}, fmt.Errorf(
+						"apply final delivery confirmation: %w", updateErr,
+					)
+				}
+				if tag.RowsAffected() == 1 {
+					// The recipient is no longer being processed by an active SMTP
+					// worker, so final delivery can safely become its current state.
+					nextStatus = "delivered"
+				}
 			}
 		}
 	case "delayed", "relayed", "expanded":
