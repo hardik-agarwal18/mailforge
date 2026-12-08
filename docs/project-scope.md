@@ -4,6 +4,10 @@
 
 MailForge is a self-built Go SMTP submission and asynchronous outbound email-delivery engine. The project demonstrates protocol handling, cryptographic signing, durable event-driven processing, PostgreSQL state management, Redis Streams, retry/lease design, failure recovery, and metrics/monitoring.
 
+## Active feature freeze
+
+The implemented product scope is frozen as of December 9, 2026. Production-readiness work may correct defects and strengthen security, reliability, performance bounds, CI, deployment safety, documentation, and operations. It must not add product domains, remove existing capabilities, or silently change public SMTP behavior, CLI contracts, configuration names, or persisted-data semantics. Database changes must be backward-compatible where practical, have explicit up/down migrations, and preserve existing records. Any scope expansion requires a separate explicit decision.
+
 ## Included in the current project
 
 - Authenticated SMTP submission with STARTTLS.

@@ -23,12 +23,13 @@ import (
 )
 
 const (
-	DefaultMaxHeaderBytes = 64 * 1024
-	DefaultMaxHeaderLine  = 998
-	DefaultMaxHeaderCount = 200
-	DefaultMaxParts       = 100
-	DefaultMaxDepth       = 10
-	DefaultMaxDecodedSize = 10 * 1024 * 1024
+	DefaultMaxHeaderBytes   = 64 * 1024
+	DefaultMaxHeaderLine    = 998
+	DefaultMaxHeaderCount   = 200
+	DefaultMaxParts         = 100
+	DefaultMaxDepth         = 10
+	DefaultMaxDecodedSize   = 10 * 1024 * 1024
+	DefaultMaxBufferedBytes = 20 * 1024 * 1024
 )
 
 var (
@@ -37,22 +38,24 @@ var (
 )
 
 type Limits struct {
-	MaxHeaderBytes  int
-	MaxHeaderLine   int
-	MaxHeaderCount  int
-	MaxParts        int
-	MaxDepth        int
-	MaxDecodedBytes int64
+	MaxHeaderBytes   int
+	MaxHeaderLine    int
+	MaxHeaderCount   int
+	MaxParts         int
+	MaxDepth         int
+	MaxDecodedBytes  int64
+	MaxBufferedBytes int64 // Aggregate size of multipart body buffers retained during parsing.
 }
 
 func DefaultLimits() Limits {
 	return Limits{
-		MaxHeaderBytes:  DefaultMaxHeaderBytes,
-		MaxHeaderLine:   DefaultMaxHeaderLine,
-		MaxHeaderCount:  DefaultMaxHeaderCount,
-		MaxParts:        DefaultMaxParts,
-		MaxDepth:        DefaultMaxDepth,
-		MaxDecodedBytes: DefaultMaxDecodedSize,
+		MaxHeaderBytes:   DefaultMaxHeaderBytes,
+		MaxHeaderLine:    DefaultMaxHeaderLine,
+		MaxHeaderCount:   DefaultMaxHeaderCount,
+		MaxParts:         DefaultMaxParts,
+		MaxDepth:         DefaultMaxDepth,
+		MaxDecodedBytes:  DefaultMaxDecodedSize,
+		MaxBufferedBytes: DefaultMaxBufferedBytes,
 	}
 }
 
@@ -100,11 +103,16 @@ type decodedByteCounter struct {
 	total int64
 }
 
+type bufferedByteCounter struct {
+	total int64
+}
+
 type parser struct {
-	limits       Limits
-	partCount    int
-	decodedBytes *decodedByteCounter
-	result       ParsedMessage
+	limits        Limits
+	partCount     int
+	decodedBytes  *decodedByteCounter
+	bufferedBytes *bufferedByteCounter
+	result        ParsedMessage
 }
 
 // Parse validates and decodes a message without changing its original bytes.
@@ -116,8 +124,9 @@ func Parse(raw []byte) (*ParsedMessage, error) {
 
 func ParseWithLimits(raw []byte, limits Limits) (*ParsedMessage, error) {
 	p := &parser{
-		limits:       normalizeLimits(limits),
-		decodedBytes: &decodedByteCounter{},
+		limits:        normalizeLimits(limits),
+		decodedBytes:  &decodedByteCounter{},
+		bufferedBytes: &bufferedByteCounter{},
 	}
 	if err := p.parseMessageBytes(raw, 0); err != nil {
 		return nil, err
@@ -176,6 +185,9 @@ func normalizeLimits(l Limits) Limits {
 	}
 	if l.MaxDecodedBytes > 0 {
 		d.MaxDecodedBytes = l.MaxDecodedBytes
+	}
+	if l.MaxBufferedBytes > 0 {
+		d.MaxBufferedBytes = l.MaxBufferedBytes
 	}
 	return d
 }
@@ -432,10 +444,11 @@ func (p *parser) parseEntity(h textproto.MIMEHeader, body io.Reader, path string
 		if boundary == "" || len(boundary) > 70 {
 			return fmt.Errorf("%w: multipart boundary is missing or invalid", ErrMalformedMessage)
 		}
-		encoded, readErr := readBounded(body, p.limits.MaxDecodedBytes)
+		encoded, readErr := p.readBuffered(body)
 		if readErr != nil {
 			return readErr
 		}
+		defer p.releaseBuffered(int64(len(encoded)))
 		if err := validateIdentityEncoding(encoded, cte); err != nil {
 			return err
 		}
@@ -492,9 +505,10 @@ func (p *parser) parseEntity(h textproto.MIMEHeader, body io.Reader, path string
 	if mediaType == "message/rfc822" {
 		decodedBytesBefore := p.decodedBytes.total
 		nestedParser := &parser{
-			limits:       p.limits,
-			partCount:    p.partCount,
-			decodedBytes: p.decodedBytes,
+			limits:        p.limits,
+			partCount:     p.partCount,
+			decodedBytes:  p.decodedBytes,
+			bufferedBytes: p.bufferedBytes,
 		}
 		if nestedErr := nestedParser.parseMessageBytes(decoded, depth+1); nestedErr != nil {
 			return fmt.Errorf("parse encapsulated message at %s: %w", path, nestedErr)
@@ -605,15 +619,37 @@ func (p *parser) readLimited(reader io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func readBounded(reader io.Reader, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
-	if err != nil {
-		return nil, fmt.Errorf("%w: read MIME entity: %v", ErrMalformedMessage, err)
-	}
-	if int64(len(data)) > limit {
+// readBuffered bounds the aggregate size of multipart bodies that are
+// simultaneously retained while nested MIME entities are parsed. The
+// parent multipart buffer remains charged until all of its children finish,
+// so nested multipart messages cannot each consume the full per-entity cap.
+func (p *parser) readBuffered(reader io.Reader) ([]byte, error) {
+	remaining := p.limits.MaxBufferedBytes - p.bufferedBytes.total
+	if remaining < 0 {
 		return nil, ErrMIMETooLarge
 	}
+	readLimit := remaining
+	if remaining < int64(^uint64(0)>>1) {
+		readLimit++ // Read one sentinel byte to detect an over-limit entity.
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, readLimit))
+	if err != nil {
+		return nil, fmt.Errorf("%w: read multipart entity: %v", ErrMalformedMessage, err)
+	}
+	if int64(len(data)) > remaining {
+		return nil, ErrMIMETooLarge
+	}
+	p.bufferedBytes.total += int64(len(data))
 	return data, nil
+}
+
+func (p *parser) releaseBuffered(size int64) {
+	p.bufferedBytes.total -= size
+	if p.bufferedBytes.total < 0 {
+		// This is an internal accounting invariant. Clamp defensively rather
+		// than allowing a later parse to bypass the configured budget.
+		p.bufferedBytes.total = 0
+	}
 }
 
 func (p *parser) decodeBody(body io.Reader, encoding string) ([]byte, error) {

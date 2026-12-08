@@ -70,7 +70,13 @@ func (p *Processor) Process(
 
 	envelopeSender := job.Sender
 	if p.bounceAddressGenerator != nil {
-		envelopeSender, err = p.bounceAddressGenerator.AddressForRecipient(job.RecipientID)
+		if attemptGenerator, ok := p.bounceAddressGenerator.(AttemptBounceAddressGenerator); ok {
+			envelopeSender, err = attemptGenerator.AddressForAttempt(job.RecipientID, job.Attempts)
+		} else {
+			// Compatibility for custom generators that predate attempt-scoped
+			// VERP. The production bounce.Generator implements the stronger API.
+			envelopeSender, err = p.bounceAddressGenerator.AddressForRecipient(job.RecipientID)
+		}
 		if err != nil {
 			return fmt.Errorf("generate recipient VERP return-path: %w", err)
 		}

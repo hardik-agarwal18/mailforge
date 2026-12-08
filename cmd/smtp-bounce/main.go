@@ -33,17 +33,20 @@ func (p *dsnProcessor) ProcessDSN(ctx context.Context, envelopeRecipient string,
 	if err != nil {
 		if errors.Is(err, dsn.ErrInvalidReport) ||
 			errors.Is(err, delivery.ErrDSNRecipientMismatch) ||
-			errors.Is(err, delivery.ErrDSNRecipientMissing) {
+			errors.Is(err, delivery.ErrDSNRecipientMissing) ||
+			errors.Is(err, delivery.ErrDSNMessageMismatch) ||
+			errors.Is(err, delivery.ErrDSNAttemptMismatch) {
 			return err
 		}
 		return bouncereceiver.TemporaryError{Err: err}
 	}
 	log.Printf(
-		"DSN committed recipient_id=%s action=%s status=%s duplicate=%t suppressed=%t",
+		"DSN committed recipient_id=%s action=%s status=%s duplicate=%t stale=%t suppressed=%t",
 		result.RecipientID,
 		result.Action,
 		result.Status,
 		result.Duplicate,
+		result.Stale,
 		result.Suppressed,
 	)
 	return nil

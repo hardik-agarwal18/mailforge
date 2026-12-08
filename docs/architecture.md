@@ -61,7 +61,7 @@ If the connection is lost after the remote server may have accepted DATA but bef
 
 The delivery worker can DKIM-sign outbound messages using configured key material. The keyset mechanism supports active and retiring selectors so DNS can publish overlapping public keys during rotation.
 
-VERP bounce addresses correlate DSNs with the original recipient. The bounce receiver validates the HMAC token, parses the DSN, records processed reports idempotently, updates recipient outcomes, and creates suppression records for hard bounces.
+VERP bounce addresses bind the recipient UUID and delivery-attempt number to an HMAC token. The bounce receiver validates that token, verifies the optional DSN `Original-Message-ID` against the stored message, parses the report, and records it idempotently. Reports for older attempts remain audit records and cannot overwrite a newer attempt's state or lease. Current-attempt reports can resolve delivery outcomes and create suppression records for hard bounces. Legacy recipient-only tokens remain verifiable during compatibility, but may change state only when exactly one attempt is recorded.
 
 ### Observability
 
@@ -109,6 +109,6 @@ The principal recipient statuses are:
 4. Recipient leases protect the outbound SMTP operation from concurrent processing.
 5. Temporary and permanent SMTP responses have different state transitions.
 6. Ambiguous SMTP results are not automatically replayed as if failure were certain.
-7. DSN processing is idempotent and uses a signed VERP correlation token.
+7. DSN processing is idempotent, validates signed recipient-and-attempt VERP tokens, and treats stale-attempt reports as audit-only.
 
 These guarantees reduce duplicate work and lost work, but they do not transform SMTP into an exactly-once transport.

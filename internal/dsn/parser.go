@@ -26,7 +26,10 @@ var statusPattern = regexp.MustCompile(`^[245]\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-
 var ErrInvalidReport = errors.New("invalid delivery status notification")
 
 type Report struct {
+	// MessageID identifies the DSN notification itself. OriginalMessageID
+	// identifies the message described by the report, when supplied by the MTA.
 	MessageID          string
+	OriginalMessageID  string
 	FinalRecipient     string
 	OriginalRecipient  string
 	Action             string
@@ -164,9 +167,14 @@ func Parse(raw []byte) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
+	originalMessageID, err := optionalField(perMessage, "Original-Message-ID")
+	if err != nil {
+		return Report{}, err
+	}
 
 	return Report{
 		MessageID:          message.Header.Get("Message-ID"),
+		OriginalMessageID:  truncate(originalMessageID, 998),
 		FinalRecipient:     finalRecipient,
 		OriginalRecipient:  originalRecipient,
 		Action:             action,

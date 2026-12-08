@@ -74,6 +74,64 @@ func TestIntegrationSuccessfulDeliveryThroughSMTPRelay(t *testing.T) {
 	}
 }
 
+func TestIntegrationProcessorUsesAttemptScopedVERPForEveryRetry(t *testing.T) {
+	db := integrationPostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recipientID, messageID := integrationCreateRecipient(t, ctx, db)
+	// Model a deferred first attempt. ClaimRecipient must atomically increment
+	// the counter and give the retry its own VERP identity.
+	if _, err := db.Exec(ctx, `
+		UPDATE recipients
+		SET status = 'deferred', attempts = 1, next_attempt_at = NOW()
+		WHERE id = $1::uuid
+	`, recipientID); err != nil {
+		t.Fatalf("prepare deferred recipient: %v", err)
+	}
+
+	generator, err := bounce.NewGenerator("bounces.example.test", []byte(strings.Repeat("k", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := &bounceCaptureSender{}
+	processor := NewProcessor(NewRepository(db), sender)
+	processor.SetBounceAddressGenerator(generator)
+	if err := processor.Process(ctx, DeliveryJob{
+		RecipientID: recipientID,
+		MessageID:   messageID,
+		Email:       "recipient@example.test",
+	}); err != nil {
+		t.Fatalf("process retry with attempt-scoped VERP: %v", err)
+	}
+
+	gotRecipient, gotAttempt, legacy, err := generator.RecipientAttempt(sender.envelopeSender)
+	if err != nil {
+		t.Fatalf("verify captured MAIL FROM: %v", err)
+	}
+	if gotRecipient != recipientID || gotAttempt != 2 || legacy {
+		t.Fatalf("captured VERP identity = (%q, %d, legacy=%t), want (%q, 2, false)", gotRecipient, gotAttempt, legacy, recipientID)
+	}
+
+	var status string
+	var attempts int
+	if err := db.QueryRow(ctx, `SELECT status, attempts FROM recipients WHERE id = $1::uuid`, recipientID).Scan(&status, &attempts); err != nil {
+		t.Fatalf("read retry result: %v", err)
+	}
+	if status != "delivered" || attempts != 2 {
+		t.Fatalf("recipient state = %s/%d, want delivered/2", status, attempts)
+	}
+}
+
+type bounceCaptureSender struct {
+	envelopeSender string
+}
+
+func (s *bounceCaptureSender) Send(_ context.Context, envelopeSender, _ string, _ []byte) error {
+	s.envelopeSender = envelopeSender
+	return nil
+}
+
 func TestIntegrationAmbiguousFinalDATAOutcomeBecomesUnknownWithoutRetry(t *testing.T) {
 	db := integrationPostgres(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -904,11 +962,14 @@ func TestIntegrationProcessDSNIsIdempotentAndSuppressesHardBounce(t *testing.T) 
 	defer cancel()
 
 	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	if _, err := db.Exec(ctx, `UPDATE recipients SET attempts = 1 WHERE id = $1::uuid`, recipientID); err != nil {
+		t.Fatalf("record delivery attempt: %v", err)
+	}
 	generator, err := bounce.NewGenerator("bounces.example.test", []byte(strings.Repeat("k", 32)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	verp, err := generator.AddressForRecipient(recipientID)
+	verp, err := generator.AddressForAttempt(recipientID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -945,7 +1006,10 @@ func TestIntegrationProcessDSNIsIdempotentAndSuppressesHardBounce(t *testing.T) 
 	// send to the same mailbox. Idempotency must be scoped to recipient ID,
 	// not globally to the raw report hash.
 	secondRecipientID, _ := integrationCreateRecipient(t, ctx, db)
-	secondVERP, err := generator.AddressForRecipient(secondRecipientID)
+	if _, err := db.Exec(ctx, `UPDATE recipients SET attempts = 1 WHERE id = $1::uuid`, secondRecipientID); err != nil {
+		t.Fatalf("record second delivery attempt: %v", err)
+	}
+	secondVERP, err := generator.AddressForAttempt(secondRecipientID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

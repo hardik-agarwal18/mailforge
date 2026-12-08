@@ -15,6 +15,7 @@ const validReport = "From: Mail Delivery Subsystem <mailer-daemon@example.net>\r
 	"--dsn-boundary\r\n" +
 	"Content-Type: message/delivery-status\r\n\r\n" +
 	"Reporting-MTA: dns; mx.example.net\r\n" +
+	"Original-Message-ID: <original-1@example.com>\r\n" +
 	"\r\n" +
 	"Final-Recipient: rfc822; alice@example.com\r\n" +
 	"Action: failed\r\n" +
@@ -39,6 +40,12 @@ func TestParseFailedDSN(t *testing.T) {
 	}
 	if report.ReportingMTA != "dns; mx.example.net" {
 		t.Fatalf("reporting MTA = %q", report.ReportingMTA)
+	}
+	if report.MessageID != "<dsn-1@example.net>" {
+		t.Fatalf("DSN MessageID = %q", report.MessageID)
+	}
+	if report.OriginalMessageID != "<original-1@example.com>" {
+		t.Fatalf("OriginalMessageID = %q", report.OriginalMessageID)
 	}
 }
 

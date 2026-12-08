@@ -133,8 +133,10 @@ func TestIntegrationProcessDSNDeduplicationIsScopedToRecipientID(t *testing.T) {
 
 	firstRecipientID, _ := integrationCreateRecipient(t, ctx, db)
 	secondRecipientID, _ := integrationCreateRecipient(t, ctx, db)
+	issue10SetRecipientAttempts(t, ctx, db, firstRecipientID, "pending", 1)
+	issue10SetRecipientAttempts(t, ctx, db, secondRecipientID, "pending", 1)
 	generator := issue10BounceGenerator(t)
-	secondVERP, err := generator.AddressForRecipient(secondRecipientID)
+	secondVERP, err := generator.AddressForAttempt(secondRecipientID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,8 +167,9 @@ func TestIntegrationProcessDSNConcurrentFirstTimeRequestsAreIdempotent(t *testin
 	defer cancel()
 
 	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	issue10SetRecipientAttempts(t, ctx, db, recipientID, "pending", 1)
 	generator := issue10BounceGenerator(t)
-	verp, err := generator.AddressForRecipient(recipientID)
+	verp, err := generator.AddressForAttempt(recipientID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,4 +288,232 @@ func issue10SeedProcessedReport(t *testing.T, ctx context.Context, db *pgxpool.P
 		t.Fatalf("seed existing processed DSN report: %v", err)
 	}
 	return reportID
+}
+
+func TestIntegrationProcessDSNIgnoresStaleAttemptWithoutChangingCurrentLease(t *testing.T) {
+	db := integrationPostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	if _, err := db.Exec(ctx, `
+        UPDATE recipients
+        SET status = 'delivering', attempts = 2,
+            delivery_lease_until = NOW() + INTERVAL '5 minutes',
+            delivery_lease_token = gen_random_uuid(), next_attempt_at = NULL
+        WHERE id = $1::uuid
+    `, recipientID); err != nil {
+		t.Fatalf("prepare current attempt lease: %v", err)
+	}
+	generator := issue10BounceGenerator(t)
+	staleVERP, err := generator.AddressForAttempt(recipientID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := NewRepository(db).ProcessDSN(ctx, generator, staleVERP, issue10ValidReport())
+	if err != nil {
+		t.Fatalf("ProcessDSN(stale attempt): %v", err)
+	}
+	if !result.Stale || result.Duplicate || result.Suppressed {
+		t.Fatalf("stale DSN result = %#v, want stale and no side effects", result)
+	}
+
+	var status, leaseToken string
+	var leaseActive bool
+	if err := db.QueryRow(ctx, `
+        SELECT status, delivery_lease_token::text, delivery_lease_until > NOW()
+        FROM recipients WHERE id = $1::uuid
+    `, recipientID).Scan(&status, &leaseToken, &leaseActive); err != nil {
+		t.Fatal(err)
+	}
+	var stale, attemptNumber bool
+	if err := db.QueryRow(ctx, `
+        SELECT stale, attempt_number = 1
+        FROM processed_dsn_reports WHERE recipient_id = $1::uuid
+    `, recipientID).Scan(&stale, &attemptNumber); err != nil {
+		t.Fatal(err)
+	}
+	var suppressions int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*)::integer FROM recipient_suppressions`).Scan(&suppressions); err != nil {
+		t.Fatal(err)
+	}
+	if status != "delivering" || leaseToken == "" || !leaseActive || !stale || !attemptNumber || suppressions != 0 {
+		t.Fatalf("stale DSN changed current state: status=%q lease=%q active=%t stale=%t attempt=%t suppressions=%d", status, leaseToken, leaseActive, stale, attemptNumber, suppressions)
+	}
+}
+
+func TestIntegrationProcessDSNLegacyVERPIsAuditOnlyAfterRetry(t *testing.T) {
+	db := integrationPostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	if _, err := db.Exec(ctx, `
+		UPDATE recipients
+		SET status = 'delivering', attempts = 2,
+		    delivery_lease_until = NOW() + INTERVAL '5 minutes',
+		    delivery_lease_token = gen_random_uuid(), next_attempt_at = NULL
+		WHERE id = $1::uuid
+	`, recipientID); err != nil {
+		t.Fatalf("prepare current attempt lease: %v", err)
+	}
+	generator := issue10BounceGenerator(t)
+	legacyVERP, err := generator.AddressForRecipient(recipientID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := NewRepository(db).ProcessDSN(ctx, generator, legacyVERP, issue10ValidReport())
+	if err != nil {
+		t.Fatalf("ProcessDSN(legacy attempt): %v", err)
+	}
+	if !result.Stale || result.Duplicate || result.Suppressed {
+		t.Fatalf("legacy DSN result = %#v, want stale audit-only report", result)
+	}
+	var status string
+	var leaseActive bool
+	if err := db.QueryRow(ctx, `
+		SELECT status, delivery_lease_until > NOW()
+		FROM recipients WHERE id = $1::uuid
+	`, recipientID).Scan(&status, &leaseActive); err != nil {
+		t.Fatal(err)
+	}
+	var reports, suppressions int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*)::integer FROM processed_dsn_reports WHERE recipient_id = $1::uuid`, recipientID).Scan(&reports); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(ctx, `SELECT COUNT(*)::integer FROM recipient_suppressions`).Scan(&suppressions); err != nil {
+		t.Fatal(err)
+	}
+	if status != "delivering" || !leaseActive || reports != 1 || suppressions != 0 {
+		t.Fatalf("legacy stale DSN state: status=%q lease_active=%t reports=%d suppressions=%d", status, leaseActive, reports, suppressions)
+	}
+}
+
+func TestIntegrationProcessDSNPositiveReportResolvesUnknownCurrentAttempt(t *testing.T) {
+	db := integrationPostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	issue10SetRecipientAttempts(t, ctx, db, recipientID, "unknown", 2)
+	var originalMessageID string
+	if err := db.QueryRow(ctx, `
+        SELECT m.message_id FROM messages m
+        JOIN recipients r ON r.message_id = m.id
+        WHERE r.id = $1::uuid
+    `, recipientID).Scan(&originalMessageID); err != nil {
+		t.Fatal(err)
+	}
+
+	generator := issue10BounceGenerator(t)
+	verp, err := generator.AddressForAttempt(recipientID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := issue10Report("delivered", "2.0.0", originalMessageID)
+	result, err := NewRepository(db).ProcessDSN(ctx, generator, verp, report)
+	if err != nil {
+		t.Fatalf("ProcessDSN(delivered): %v", err)
+	}
+	if result.Stale || result.Duplicate {
+		t.Fatalf("current-attempt positive DSN result = %#v", result)
+	}
+
+	var status string
+	var confirmed bool
+	if err := db.QueryRow(ctx, `
+        SELECT status, final_delivery_confirmed_at IS NOT NULL
+        FROM recipients WHERE id = $1::uuid
+    `, recipientID).Scan(&status, &confirmed); err != nil {
+		t.Fatal(err)
+	}
+	var storedOriginalMessageID string
+	var attemptNumber int
+	var stale bool
+	if err := db.QueryRow(ctx, `
+        SELECT original_message_id, attempt_number, stale
+        FROM processed_dsn_reports WHERE recipient_id = $1::uuid
+    `, recipientID).Scan(&storedOriginalMessageID, &attemptNumber, &stale); err != nil {
+		t.Fatal(err)
+	}
+	if status != "delivered" || !confirmed || storedOriginalMessageID != originalMessageID || attemptNumber != 2 || stale {
+		t.Fatalf("positive DSN state: status=%q confirmed=%t original_message_id=%q attempt=%d stale=%t", status, confirmed, storedOriginalMessageID, attemptNumber, stale)
+	}
+}
+
+func TestIntegrationProcessDSNRejectsMismatchedOriginalMessageID(t *testing.T) {
+	db := integrationPostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	issue10SetRecipientAttempts(t, ctx, db, recipientID, "pending", 1)
+	generator := issue10BounceGenerator(t)
+	verp, err := generator.AddressForAttempt(recipientID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = NewRepository(db).ProcessDSN(ctx, generator, verp, issue10Report("failed", "5.1.1", "<unrelated@example.test>"))
+	if !errors.Is(err, ErrDSNMessageMismatch) {
+		t.Fatalf("ProcessDSN() error = %v, want ErrDSNMessageMismatch", err)
+	}
+	var reports, suppressions int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*)::integer FROM processed_dsn_reports WHERE recipient_id = $1::uuid`, recipientID).Scan(&reports); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(ctx, `SELECT COUNT(*)::integer FROM recipient_suppressions`).Scan(&suppressions); err != nil {
+		t.Fatal(err)
+	}
+	if reports != 0 || suppressions != 0 {
+		t.Fatalf("mismatched DSN side effects: reports=%d suppressions=%d", reports, suppressions)
+	}
+}
+
+func TestIntegrationProcessDSNRejectsFutureAttemptToken(t *testing.T) {
+	db := integrationPostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recipientID, _ := integrationCreateRecipient(t, ctx, db)
+	issue10SetRecipientAttempts(t, ctx, db, recipientID, "pending", 1)
+	generator := issue10BounceGenerator(t)
+	futureVERP, err := generator.AddressForAttempt(recipientID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewRepository(db).ProcessDSN(ctx, generator, futureVERP, issue10ValidReport())
+	if !errors.Is(err, ErrDSNAttemptMismatch) {
+		t.Fatalf("ProcessDSN() error = %v, want ErrDSNAttemptMismatch", err)
+	}
+}
+
+func issue10SetRecipientAttempts(t *testing.T, ctx context.Context, db *pgxpool.Pool, recipientID, status string, attempts int) {
+	t.Helper()
+	if _, err := db.Exec(ctx, `
+        UPDATE recipients
+        SET status = $2, attempts = $3,
+            unknown_at = CASE WHEN $2 = 'unknown' THEN NOW() ELSE unknown_at END,
+            next_attempt_at = CASE WHEN $2 IN ('pending', 'deferred') THEN NOW() ELSE NULL END
+        WHERE id = $1::uuid
+    `, recipientID, status, attempts); err != nil {
+		t.Fatalf("set recipient attempts/status: %v", err)
+	}
+}
+
+func issue10Report(action, enhancedStatus, originalMessageID string) []byte {
+	return []byte("From: Mail Delivery Subsystem <mailer-daemon@example.net>\r\n" +
+		"Message-ID: <dsn-attempt@example.net>\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/report; report-type=delivery-status; boundary=dsn-attempt\r\n\r\n" +
+		"--dsn-attempt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDelivery status report.\r\n" +
+		"--dsn-attempt\r\nContent-Type: message/delivery-status\r\n\r\n" +
+		"Reporting-MTA: dns; mx.example.net\r\n" +
+		"Original-Message-ID: " + originalMessageID + "\r\n\r\n" +
+		"Final-Recipient: rfc822; recipient@example.test\r\n" +
+		"Action: " + action + "\r\n" +
+		"Status: " + enhancedStatus + "\r\n\r\n" +
+		"--dsn-attempt--\r\n")
 }

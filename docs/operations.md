@@ -17,6 +17,11 @@ This guide describes local operation and the minimum operator checks for MailFor
 
 Run long-lived application commands in separate processes/terminals. Each process needs the appropriate environment variables and database/Redis access.
 
+DSNs generated for an earlier delivery attempt are stored with `stale=true` and
+produce `dsn_stale_*` history events. They are audit-only: they do not change
+the current recipient status, active lease, retry schedule, or suppression
+record. Inspect those events when investigating a delivery that was retried.
+
 ## Local dependency stack
 
 Start and inspect dependencies:

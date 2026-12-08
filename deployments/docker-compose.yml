@@ -112,6 +112,32 @@ services:
       start_period: 15s
     stop_grace_period: 30s
 
+  # Optional DSN ingress. Enable only after installing the server certificate,
+  # client CA, and exact trusted-MTA CIDRs in .env/secrets. The default host
+  # binding is loopback; production exposure must be deliberately configured.
+  smtp-bounce:
+    <<: *mailforge-app
+    profiles: ["bounce"]
+    command: ["/app/bin/smtp-bounce"]
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable"
+      SMTP_BOUNCE_DOMAIN: ${SMTP_BOUNCE_DOMAIN}
+      SMTP_BOUNCE_HMAC_SECRET: ${SMTP_BOUNCE_HMAC_SECRET}
+      SMTP_BOUNCE_LISTEN_ADDR: "0.0.0.0:2526"
+      SMTP_BOUNCE_TRUSTED_PEERS: ${SMTP_BOUNCE_TRUSTED_PEERS:-}
+      SMTP_BOUNCE_TLS_CERT_FILE: "/app/secrets/bounce-cert.pem"
+      SMTP_BOUNCE_TLS_KEY_FILE: "/app/secrets/bounce-key.pem"
+      SMTP_BOUNCE_TLS_CLIENT_CA_FILE: "/app/secrets/trusted-mta-client-ca.pem"
+      SMTP_BOUNCE_MAX_CONNECTIONS: ${SMTP_BOUNCE_MAX_CONNECTIONS:-100}
+      SMTP_BOUNCE_MAX_DSNS_PER_PEER_PER_MINUTE: ${SMTP_BOUNCE_MAX_DSNS_PER_PEER_PER_MINUTE:-300}
+      SMTP_BOUNCE_PROCESS_TIMEOUT: ${SMTP_BOUNCE_PROCESS_TIMEOUT:-20s}
+    ports:
+      - "${SMTP_BOUNCE_PUBLISH_BIND:-127.0.0.1}:2526:2526"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    stop_grace_period: 30s
+
   outbox-publisher:
     <<: *mailforge-app
     command: ["/app/bin/outbox-publisher"]

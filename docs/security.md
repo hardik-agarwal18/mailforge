@@ -10,8 +10,9 @@ MailForge includes several security controls, but the repository is a student/po
 - SMTP AUTH attempts are rate-limited using Redis-backed atomic operations; the limiter fails closed when Redis is unavailable.
 - Submission quotas are tracked by authenticated account identity and source IP; account usage is keyed by the credential identity, not the envelope sender.
 - SMTP listener limits restrict concurrent connections, authentication, DATA handling, and recipient count.
+- MIME parsing enforces header, nesting, part-count, decoded-content, and aggregate retained multipart-buffer limits.
 - DKIM signing supports managed key material and active/retiring selectors for rotation.
-- Bounce tokens use HMAC validation; DSN processing is idempotent and hard-bounce suppression is persisted.
+- Bounce tokens use HMAC validation and identify an individual delivery attempt; DSN processing is idempotent, stale-attempt reports are audit-only, and hard-bounce suppression is persisted.
 - The DSN receiver accepts loopback peers by default. A non-loopback listener cannot start without an explicit trusted MTA source-IP/CIDR allowlist; DSN processing is rate-limited per source IP.
 - Submission and outbox-publisher metrics listeners default to loopback (`127.0.0.1`), not all interfaces.
 - Ambiguous delivery outcomes can only be reconciled through an explicit operator command that requires an actor and reason and writes a durable audit record.
@@ -54,6 +55,7 @@ If a secret is accidentally committed, rotate it. Removing it from the latest co
 - Keep `SMTP_BOUNCE_LISTEN_ADDR` on loopback behind a trusted MTA wherever possible. If the receiver must bind to a non-loopback interface, set `SMTP_BOUNCE_TRUSTED_PEERS` to exact MTA IPs/CIDRs and configure `SMTP_BOUNCE_TLS_CLIENT_CA_FILE` with the CA that issued the MTA client certificate. The process refuses non-loopback binding without both a non-wildcard peer allowlist and mutual TLS (`RequireAndVerifyClientCert`).
 - Restrict the front MTA so only its DSN/bounce transport can reach the receiver. Apply firewall rules in addition to the application allowlist. Never put `0.0.0.0/0` or `::/0` in `SMTP_BOUNCE_TRUSTED_PEERS`.
 - Configure `SMTP_BOUNCE_MAX_DSNS_PER_PEER_PER_MINUTE` for expected MTA volume; the default is 300 per source IP per receiver process. For multiple receiver replicas, also enforce a shared limit at the front MTA or network edge. Monitor rate-limit responses and adjust deliberately.
+- Newly generated VERP addresses bind the recipient UUID and delivery-attempt number. Reports for earlier attempts are retained as stale audit records and cannot mutate the current recipient status, lease, retry schedule, or suppression decision. Legacy recipient-only VERP addresses remain verifiable for compatibility, but they can mutate state only while exactly one delivery attempt is recorded. If an MTA does not include `Original-Message-ID`, the attempt-scoped VERP token remains the primary correlation check; when supplied, the original message ID is checked against the stored message.
 - The VERP HMAC authenticates the return-path token and recipient correlation; it does **not** cryptographically authenticate the DSN body or prove who authored it. The trusted MTA/IP boundary is an ingress control, not end-to-end DSN authenticity. Treat all DSN fields as untrusted claims, and review suppression decisions/abuse signals before broad public use.
 - Treat parsed DSN content as untrusted input. Do not render DSN fields as trusted HTML or use them as shell input.
 

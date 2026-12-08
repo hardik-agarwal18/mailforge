@@ -213,6 +213,22 @@ func TestParseEnforcesLimits(t *testing.T) {
 			t.Fatalf("error = %v", err)
 		}
 	})
+	t.Run("aggregate nested multipart buffers", func(t *testing.T) {
+		innerBody := "--inner\r\nContent-Type: text/plain\r\n\r\nbody\r\n--inner--\r\n"
+		outerBody := "--outer\r\nContent-Type: multipart/mixed; boundary=inner\r\n\r\n" +
+			innerBody + "\r\n--outer--\r\n"
+		maxBuffered := int64(len(outerBody) + len(innerBody) - 1)
+		if int64(len(outerBody)) >= maxBuffered || int64(len(innerBody)) >= maxBuffered {
+			t.Fatal("test fixture must fit each individual buffer but exceed the aggregate budget")
+		}
+		limits := DefaultLimits()
+		limits.MaxBufferedBytes = maxBuffered
+		raw := []byte("Content-Type: multipart/mixed; boundary=outer\r\n\r\n" + outerBody)
+		_, err := ParseWithLimits(raw, limits)
+		if !errors.Is(err, ErrMIMETooLarge) {
+			t.Fatalf("ParseWithLimits() error = %v, want ErrMIMETooLarge", err)
+		}
+	})
 	t.Run("parts", func(t *testing.T) {
 		limits := DefaultLimits()
 		limits.MaxParts = 1

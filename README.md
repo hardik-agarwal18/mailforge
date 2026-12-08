@@ -67,7 +67,7 @@ MailForge explores these problems through PostgreSQL transactions, a transaction
 
 - DKIM signing for outbound messages.
 - Keyset-based DKIM configuration with active/retiring selectors and hot reload; invalid updates retain the last-known-good signer.
-- Per-recipient VERP return paths authenticated with HMAC.
+- Per-recipient, per-attempt VERP return paths authenticated with HMAC; stale reports from earlier attempts are retained for audit without changing current delivery state.
 - Inbound DSN receiver with trusted-peer controls and optional mutual TLS.
 - RFC 3464 delivery-status report parsing and recipient correlation.
 - Idempotent DSN persistence and hard-bounce suppression.
@@ -119,7 +119,7 @@ flowchart TD
 | `outbox-publisher` | Claims due outbox records and publishes delivery work to Redis Streams. |
 | Redis Streams | Distributes delivery work and tracks consumer-group pending entries. |
 | `delivery-worker` | Acquires recipient leases, signs messages when configured, sends SMTP transactions, and persists outcomes. |
-| `smtp-bounce` | Receives per-recipient DSNs, validates VERP correlation, and applies idempotent delivery-status updates. |
+| `smtp-bounce` | Receives per-recipient DSNs, validates attempt-scoped VERP correlation, and applies idempotent delivery-status updates. |
 | Observability stack | Exposes metrics and dashboards for inspecting service and delivery behavior. |
 
 ### Delivery lifecycle
